@@ -1,7 +1,9 @@
 #include "highlighter_group.hh"
 
+#include "flags.hh"
+#include "format.hh"
 #include "ranges.hh"
-#include "string_utils.hh"
+
 
 namespace Kakoune
 {
@@ -24,7 +26,7 @@ void HighlighterGroup::fill_unique_ids(Vector<StringView>& unique_ids) const
         hl.value->fill_unique_ids(unique_ids);
 }
 
-void HighlighterGroup::add_child(String name, std::unique_ptr<Highlighter>&& hl, bool override)
+void HighlighterGroup::add_child(String name, UniquePtr<Highlighter>&& hl, bool override)
 {
     if ((hl->passes() & passes()) != hl->passes())
         throw runtime_error{"cannot add that highlighter to this group, passes don't match"};
@@ -43,7 +45,10 @@ void HighlighterGroup::add_child(String name, std::unique_ptr<Highlighter>&& hl,
 
 void HighlighterGroup::remove_child(StringView id)
 {
-    m_highlighters.remove(id);
+    auto it = m_highlighters.find(id);
+    if (it == m_highlighters.end())
+        throw child_not_found(format("no such id: '{}'", id));
+    m_highlighters.remove(it);
 }
 
 Highlighter& HighlighterGroup::get_child(StringView path)
@@ -75,7 +80,8 @@ Completions HighlighterGroup::complete_child(StringView path, ByteCount cursor_p
                        | transform([](auto& hl) { return hl.value->has_children() ? hl.key + "/" : hl.key; })
                        | gather<Vector<String>>());
 
-    return { 0, 0, std::move(candidates) };
+    auto completions_flags = group ? Completions::Flags::None : Completions::Flags::Menu;
+    return { 0, 0, std::move(candidates), completions_flags };
 }
 
 void Highlighters::highlight(HighlightContext context, DisplayBuffer& display_buffer, BufferRange range)

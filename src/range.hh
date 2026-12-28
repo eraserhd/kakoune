@@ -1,6 +1,8 @@
 #ifndef range_hh_INCLUDED
 #define range_hh_INCLUDED
 
+#include <cstddef>
+
 namespace Kakoune
 {
 
@@ -10,15 +12,7 @@ struct Range
     T begin;
     T end;
 
-    friend bool operator==(const Range& lhs, const Range& rhs)
-    {
-        return lhs.begin == rhs.begin and lhs.end == rhs.end;
-    }
-
-    friend bool operator!=(const Range& lhs, const Range& rhs)
-    {
-        return not (lhs == rhs);
-    }
+    friend bool operator==(const Range& lhs, const Range& rhs) = default;
 
     friend size_t hash_value(const Range& range)
     {

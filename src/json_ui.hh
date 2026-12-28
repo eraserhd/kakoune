@@ -22,12 +22,17 @@ public:
     bool is_ok() const override { return m_stdin_watcher.fd() != -1; }
 
     void draw(const DisplayBuffer& display_buffer,
+              DisplayCoord cursor_pos,
               const Face& default_face,
-              const Face& buffer_padding) override;
+              const Face& buffer_padding,
+              ColumnCount widget_columns) override;
 
-    void draw_status(const DisplayLine& status_line,
+    void draw_status(const DisplayLine& prompt,
+                     const DisplayLine& content,
+                     const ColumnCount cursor_pos,
                      const DisplayLine& mode_line,
-                     const Face& default_face) override;
+                     const Face& default_face,
+                     StatusStyle style) override;
 
     void menu_show(ConstArrayView<DisplayLine> items,
                    DisplayCoord anchor, Face fg, Face bg,
@@ -40,12 +45,11 @@ public:
                    InfoStyle style) override;
     void info_hide() override;
 
-    void set_cursor(CursorMode mode, DisplayCoord coord) override;
-
     void refresh(bool force) override;
 
     DisplayCoord dimensions() override;
     void set_on_key(OnKeyCallback callback) override;
+    void set_on_paste(OnPasteCallback callback) override;
     void set_ui_options(const Options& options) override;
 
 private:
@@ -54,6 +58,7 @@ private:
 
     FDWatcher m_stdin_watcher;
     OnKeyCallback m_on_key;
+    OnPasteCallback m_on_paste;
     Vector<Key, MemoryDomain::Client> m_pending_keys;
     DisplayCoord m_dimensions;
     String m_requests;

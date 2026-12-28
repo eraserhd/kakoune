@@ -1,20 +1,22 @@
 #include "normal.hh"
 
-#include <functional>
-
+#include "array_view.hh"
+#include "assert.hh"
 #include "buffer.hh"
 #include "buffer_manager.hh"
 #include "buffer_utils.hh"
 #include "changes.hh"
-#include "client_manager.hh"
+#include "client.hh"
 #include "command_manager.hh"
-#include "commands.hh"
 #include "context.hh"
+#include "coord.hh"
 #include "diff.hh"
 #include "enum.hh"
 #include "face_registry.hh"
 #include "file.hh"
 #include "flags.hh"
+#include "input_handler.hh"
+#include "keymap_manager.hh"
 #include "option_manager.hh"
 #include "option_types.hh"
 #include "ranges.hh"
@@ -23,6 +25,7 @@
 #include "selectors.hh"
 #include "shell_manager.hh"
 #include "string.hh"
+#include "units.hh"
 #include "user_interface.hh"
 #include "unit_tests.hh"
 #include "window.hh"
@@ -30,8 +33,6 @@
 
 namespace Kakoune
 {
-
-using namespace std::placeholders;
 
 enum class SelectMode
 {
@@ -48,6 +49,7 @@ constexpr auto enum_desc(Meta::Type<SelectMode>)
         { SelectMode::Append, "append" },
     });
 }
+
 void merge_selections(Selection& sel, const Selection& new_sel)
 {
     const bool forward = sel.cursor() >= sel.anchor();
@@ -75,9 +77,10 @@ UnitTest test_merge_selection{[] {
     kak_assert(merge({{0, 1}, {0, 2} }, {{0, 1}, {0, 1}}) == Selection{{0, 1}, {0, 1}});
 }};
 
-template<SelectMode mode, typename T>
-void select(Context& context, T func)
+template<typename T>
+void select(Context& context, SelectMode mode, T func)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     if (mode == SelectMode::Append)
     {
@@ -132,20 +135,23 @@ void select(Context& context, T func)
 template<SelectMode mode, Optional<Selection> (*func)(const Context&, const Selection&)>
 void select(Context& context, NormalParams)
 {
-    select<mode>(context, func);
+    select(context, mode, func);
 }
 
-template<SelectMode mode, typename Func>
-void select_and_set_last(Context& context, Func&& func)
+template<typename Func>
+void select_and_set_last(Context& context, SelectMode mode, Func&& func)
 {
     context.set_last_select(
-        [func](Context& context){ select<mode>(context, func); });
-    return select<mode>(context, func);
+        [=](Context& context){ select(context, mode, func); });
+    return select(context, mode, func);
 }
 
 template<SelectMode mode = SelectMode::Replace>
-void select_coord(Buffer& buffer, BufferCoord coord, SelectionList& selections)
+void select_coord(Context& context, BufferCoord coord)
 {
+    Buffer& buffer = context.buffer();
+    ScopedSelectionEdition selection_edition{context};
+    SelectionList& selections = context.selections();
     coord = buffer.clamp(coord);
     if (mode == SelectMode::Replace)
         selections = SelectionList{ buffer, coord };
@@ -182,31 +188,40 @@ String build_autoinfo_for_mapping(const Context& context, KeymapMode mode,
     for (auto& built_in : built_ins)
     {
         String keys = join(built_in.keys |
-                           filter([&](Key k){ return not keymaps.is_mapped(k, mode); }) |
-                           transform(key_to_str),
+                           filter([&](Key k){ return keymaps.get_mapping(k, mode) == nullptr; }) |
+                           transform((String(*)(Key))to_string),
                            ',', false);
         if (not keys.empty())
             descs.emplace_back(std::move(keys), built_in.docstring);
     }
 
     for (auto& key : keymaps.get_mapped_keys(mode))
-        descs.emplace_back(key_to_str(key),
-                           keymaps.get_mapping(key, mode).docstring);
+    {
+        auto* mapping = keymaps.get_mapping(key, mode);
+        const String& docstring = mapping->docstring;
+        if (mapping->keys.empty() and docstring.empty())
+            continue;
+        if (auto it = find_if(descs, [&](auto& elem) { return elem.second == docstring; });
+            it != descs.end())
+            it->first += ',' + to_string(key);
+        else
+            descs.emplace_back(to_string(key), docstring);
+    }
 
     auto max_len = 0_col;
-    for (auto& desc : descs)
+    for (auto& [keys, docstring] : descs)
     {
-        auto len = desc.first.column_length();
+        auto len = keys.column_length();
         if (len > max_len)
             max_len = len;
     }
 
     String res;
-    for (auto& desc : descs)
+    for (auto& [keys, docstring] : descs)
         res += format("{}:{}{}\n",
-                      desc.first,
-                      String{' ', max_len - desc.first.column_length() + 1},
-                      desc.second);
+                      keys,
+                      String{' ', max_len - keys.column_length() + 1},
+                      docstring);
     return res;
 }
 
@@ -216,24 +231,24 @@ void goto_commands(Context& context, NormalParams params)
     if (params.count != 0)
     {
         context.push_jump();
-        select_coord<mode>(context.buffer(), LineCount{params.count - 1}, context.selections());
+        select_coord<mode>(context, LineCount{params.count - 1});
         if (context.has_window())
             context.window().center_line(LineCount{params.count-1});
     }
     else
     {
         on_next_key_with_autoinfo(context, "goto", KeymapMode::Goto,
-                                 [](Key key, Context& context) {
+                                  [params](Key key, Context& context) {
             auto cp = key.codepoint();
             if (not cp or key == Key::Escape)
                 return;
             auto& buffer = context.buffer();
-            switch (*cp)
+            switch (auto lower_cp = to_lower(*cp); lower_cp)
             {
             case 'g':
             case 'k':
                 context.push_jump();
-                select_coord<mode>(buffer, BufferCoord{0,0}, context.selections());
+                select_coord<mode>(context, BufferCoord{0,0});
                 break;
             case 'l':
                 select<mode, select_to_line_end<true>>(context, {});
@@ -246,17 +261,17 @@ void goto_commands(Context& context, NormalParams params)
                 break;
             case 'j':
                 context.push_jump();
-                select_coord<mode>(buffer, buffer.line_count() - 1, context.selections());
+                select_coord<mode>(context, buffer.line_count() - 1);
                 break;
             case 'e':
                 context.push_jump();
-                select_coord<mode>(buffer, buffer.back_coord(), context.selections());
+                select_coord<mode>(context, buffer.back_coord());
                 break;
             case 't':
                 if (context.has_window())
                 {
                     auto line = context.window().position().line;
-                    select_coord<mode>(buffer, line, context.selections());
+                    select_coord<mode>(context, line);
                 }
                 break;
             case 'b':
@@ -264,7 +279,7 @@ void goto_commands(Context& context, NormalParams params)
                 {
                     auto& window = context.window();
                     auto line = window.position().line + window.dimensions().line - 1;
-                    select_coord<mode>(buffer, line, context.selections());
+                    select_coord<mode>(context, line);
                 }
                 break;
             case 'c':
@@ -272,7 +287,7 @@ void goto_commands(Context& context, NormalParams params)
                 {
                     auto& window = context.window();
                     auto line = window.position().line + window.dimensions().line / 2;
-                    select_coord<mode>(buffer, line, context.selections());
+                    select_coord<mode>(context, line);
                 }
                 break;
             case 'a':
@@ -286,6 +301,30 @@ void goto_commands(Context& context, NormalParams params)
                 context.change_buffer(*target);
                 break;
             }
+            case 'd':
+            case 'u':
+            {
+                auto offset = (lower_cp == 'd' ? 1_line : -1_line) * std::max(params.count, 1);
+                select(context, mode, [&](Context& context, Selection& sel) -> Optional<Selection> {
+                    if (context.has_window())
+                    {
+                        auto& cursor = sel.cursor();
+                        auto& window = context.window();
+                        if (auto display_coord = window.display_coord(cursor))
+                        {
+                            if (cursor.display_target == -1)
+                                cursor.display_target = display_coord->column;
+                            display_coord->column = cursor.display_target;
+                            if (auto buffer_coord = window.buffer_coord(*display_coord + offset))
+                                return Selection{BufferCoordAndTarget{*buffer_coord, -1, cursor.display_target}};
+                        }
+                    }
+                    const ColumnCount tabstop = context.options()["tabstop"].get<int>();
+                    return Selection{context.buffer().offset_coord(sel.cursor(), offset, tabstop)};
+                });
+                break;
+            }
+
             case 'f':
             {
                 static constexpr char forbidden[] = { '\'', '\\', '\0' };
@@ -295,7 +334,7 @@ void goto_commands(Context& context, NormalParams params)
                     if (any_of(filename, [](char c){ return contains(forbidden, c); }))
                         throw runtime_error(format("filename contains invalid characters: '{}'", filename));
 
-                    const StringView buffer_dir = split_path(buffer.name()).first;
+                    const StringView buffer_dir = split_path(buffer.filename()).first;
                     String path = find_file(filename, buffer_dir, paths_opt);
                     if (path.empty())
                         throw runtime_error(format("unable to find file '{}'", filename));
@@ -332,7 +371,7 @@ void goto_commands(Context& context, NormalParams params)
                     throw runtime_error("no last modification position");
                 if (*pos >= buffer.back_coord())
                     pos = buffer.back_coord();
-                select_coord<mode>(buffer, *pos, context.selections());
+                select_coord<mode>(context, *pos);
                 break;
             }
             default:
@@ -343,6 +382,8 @@ void goto_commands(Context& context, NormalParams params)
             {{{'g','k'},"buffer top"},
              {{'l'},    "line end"},
              {{'h'},    "line begin"},
+             {{'u'},    "up display line"},
+             {{'d'},    "down display line"},
              {{'i'},    "line non blank start"},
              {{'j'},    "buffer bottom"},
              {{'e'},    "buffer end"},
@@ -361,6 +402,7 @@ void view_commands(Context& context, NormalParams params)
     const int count = params.count;
     on_next_key_with_autoinfo(context, "view", KeymapMode::View,
                              [count](Key key, Context& context) {
+        context.ensure_cursor_visible = false;
         if (key == Key::Escape)
             return;
 
@@ -373,6 +415,13 @@ void view_commands(Context& context, NormalParams params)
 
         const BufferCoord cursor = context.selections().main().cursor();
         Window& window = context.window();
+        window.update_display_buffer(context);
+        if (context.has_client())
+            context.client().force_redraw(false);
+
+        const DisplayCoord scrolloff = context.options()["scrolloff"].get<DisplayCoord>();
+        const LineCount line_offset{std::min((window.dimensions().line - 1) / 2, scrolloff.line)};
+        const ColumnCount column_offset{std::min((window.dimensions().column - 1) / 2, scrolloff.column)};
         switch (*cp)
         {
         case 'v':
@@ -384,19 +433,27 @@ void view_commands(Context& context, NormalParams params)
                 context.buffer()[cursor.line].column_count_to(cursor.column));
             break;
         case 't':
-            window.display_line_at(cursor.line, 0);
+            window.display_line_at(cursor.line, line_offset);
             break;
         case 'b':
-            window.display_line_at(cursor.line, window.dimensions().line-1);
+            window.display_line_at(cursor.line, window.dimensions().line-1-line_offset);
+            break;
+        case '<':
+            window.display_column_at(context.buffer()[cursor.line].column_count_to(cursor.column),
+                                    column_offset);
+            break;
+        case '>':
+            window.display_column_at(context.buffer()[cursor.line].column_count_to(cursor.column),
+                                     window.dimensions().column-1-column_offset);
             break;
         case 'h':
             window.scroll(-std::max<ColumnCount>(1, count));
             break;
         case 'j':
-            scroll_window(context,  std::max<LineCount>(1, count));
+            scroll_window(context,  std::max<LineCount>(1, count), OnHiddenCursor::PreserveSelections);
             break;
         case 'k':
-            scroll_window(context, -std::max<LineCount>(1, count));
+            scroll_window(context, -std::max<LineCount>(1, count), OnHiddenCursor::PreserveSelections);
             break;
         case 'l':
             window.scroll( std::max<ColumnCount>(1, count));
@@ -410,6 +467,8 @@ void view_commands(Context& context, NormalParams params)
          {{'m'},     "center cursor (horizontally)"},
          {{'t'},     "cursor on top"},
          {{'b'},     "cursor on bottom"},
+         {{'<'},     "cursor on left"},
+         {{'>'},     "cursor on right"},
          {{'h'},     "scroll left"},
          {{'j'},     "scroll down"},
          {{'k'},     "scroll up"},
@@ -424,11 +483,14 @@ void replace_with_char(Context& context, NormalParams)
         if (not cp or key == Key::Escape)
             return;
         ScopedEdition edition(context);
+        ScopedSelectionEdition selection_edition{context};
         Buffer& buffer = context.buffer();
-        context.selections().for_each([&](size_t index, Selection& sel) {
+        auto& sels = context.selections();
+        sels.merge_overlapping();
+        sels.for_each([&](size_t index, Selection& sel) {
             CharCount count = char_length(buffer, sel);
             replace(buffer, sel, String{*cp, count});
-        });
+        }, true);
     }, "replace with char", "enter char to replace with\n");
 }
 
@@ -444,6 +506,7 @@ void for_each_codepoint(Context& context, NormalParams)
     using Utf8It = utf8::iterator<BufferIterator>;
 
     ScopedEdition edition(context);
+    ScopedSelectionEdition selection_edition{context};
     Buffer& buffer = context.buffer();
 
     context.selections().for_each([&](size_t index, Selection& sel) {
@@ -453,7 +516,7 @@ void for_each_codepoint(Context& context, NormalParams)
              begin != end; ++begin)
             utf8::dump(std::back_inserter(str), func(*begin));
         replace(buffer, sel, str);
-    });
+    }, false);
 }
 
 void command(const Context& context, EnvVarMap env_vars, char reg = 0)
@@ -461,17 +524,15 @@ void command(const Context& context, EnvVarMap env_vars, char reg = 0)
     if (not CommandManager::has_instance())
         throw runtime_error{"commands are not supported"};
 
-    CommandManager::instance().clear_last_complete_command();
-
     String default_command = context.main_sel_register_value(reg ? reg : ':').str();
 
     context.input_handler().prompt(
         ":", {}, default_command,
-        context.faces()["Prompt"], PromptFlags::DropHistoryEntriesWithBlankPrefix,
+        context.faces()["Prompt"], PromptFlags::DropHistoryEntriesWithBlankPrefix | PromptFlags::Command,
         ':',
-        [](const Context& context, CompletionFlags flags,
-           StringView cmd_line, ByteCount pos) {
-               return CommandManager::instance().complete(context, flags, cmd_line, pos);
+        [completer=CommandManager::Completer{}](const Context& context,
+           StringView cmd_line, ByteCount pos) mutable {
+               return completer(context, cmd_line, pos);
         },
         [env_vars = std::move(env_vars), default_command](StringView cmdline, PromptEvent event, Context& context) {
             if (context.has_client())
@@ -480,7 +541,7 @@ void command(const Context& context, EnvVarMap env_vars, char reg = 0)
                 if (event == PromptEvent::Change)
                 {
                     auto info = CommandManager::instance().command_info(context, cmdline);
-                    context.input_handler().set_prompt_face(context.faces()[info ? "Prompt" : "Error"]);
+                    context.input_handler().set_prompt_face(context.faces()[info or cmdline.empty() ? "Prompt" : "Error"]);
 
                     auto autoinfo = context.options()["autoinfo"].get<AutoInfo>();
                     if (autoinfo & AutoInfo::Command)
@@ -513,9 +574,9 @@ void command(Context& context, NormalParams params)
     command(context, std::move(env_vars), params.reg);
 }
 
-BufferCoord apply_diff(Buffer& buffer, BufferCoord pos, StringView before, StringView after)
+BufferRange apply_diff(Buffer& buffer, BufferCoord pos, ArrayView<StringView> lines_before, StringView after)
 {
-    const auto lines_before = before | split_after<StringView>('\n') | gather<Vector<StringView>>();
+    BufferCoord first = pos;
     const auto lines_after = after | split_after<StringView>('\n') | gather<Vector<StringView>>();
 
     auto byte_count = [](auto&& lines, int first, int count) {
@@ -523,29 +584,107 @@ BufferCoord apply_diff(Buffer& buffer, BufferCoord pos, StringView before, Strin
                                [](ByteCount l, StringView s) { return l + s.length(); });
     };
 
+    bool have_spurious_newline = false;
     for_each_diff(lines_before.begin(), (int)lines_before.size(),
                   lines_after.begin(), (int)lines_after.size(),
                   [&, posA = 0, posB = 0](DiffOp op, int len) mutable {
         switch (op)
         {
         case DiffOp::Keep:
+            kak_assert(not have_spurious_newline);
             pos = buffer.advance(pos, byte_count(lines_before, posA, len));
             posA += len;
             posB += len;
             break;
         case DiffOp::Add:
+            if (buffer.is_end(pos))
+                have_spurious_newline = false;
             pos = buffer.insert(pos, {lines_after[posB].begin(),
                                       lines_after[posB + len - 1].end()}).end;
             posB += len;
             break;
         case DiffOp::Remove:
-            pos = buffer.erase(pos, buffer.advance(pos, byte_count(lines_before, posA, len)));
+        {
+            kak_assert(not have_spurious_newline);
+            BufferCoord end = buffer.advance(pos, byte_count(lines_before, posA, len));
+            have_spurious_newline |= buffer.is_end(end) and (pos.column != 0 or pos == BufferCoord{0,0});
+            pos = buffer.erase(pos, end);
             posA += len;
             break;
         }
+        }
     });
-    return pos;
+    if (have_spurious_newline)
+    {
+        first = std::min(first, buffer.back_coord());
+        pos = buffer.erase(buffer.back_coord(), buffer.end_coord());
+    }
+    return {first, pos};
 }
+
+UnitTest test_apply_diff{[] {
+    using Change = Buffer::Change;
+    auto validate = [&](LineCount line,
+                        StringView new_text,
+                        BufferRange expected_new_range,
+                        ConstArrayView<Change> expected_buffer_changes)
+    {
+        Buffer buffer{"", Buffer::Flags::None, {
+            StringData::create("line1\n"),
+            StringData::create("line2\n"),
+            StringData::create("line3\n"),
+        }};
+        const size_t timestamp = buffer.timestamp();
+        Vector<StringView> old_text;
+        for (auto i = line; i < buffer.line_count(); i++)
+            old_text.push_back(buffer[i]);
+        BufferRange new_text_range = apply_diff(buffer, BufferCoord{line, 0}, old_text, new_text);
+        kak_assert(new_text_range == expected_new_range);
+        kak_assert(buffer.changes_since(timestamp) == expected_buffer_changes);
+    };
+    // When appending at end, we add any missing newline
+    validate(
+        /*line=*/3,
+        "added-line3-missing-eol",
+        BufferRange{{3, 0}, {4, 0}},
+        {
+            Change{Change::Insert, {3, 0}, {4, 0}},
+        }
+    );
+    // Special case: erasing until buffer end also erases the final newline.
+    validate(
+        /*line=*/2,
+        "",
+        BufferRange{{2, 0}, {2, 0}},
+        {
+            Change{Change::Erase, {2, 0}, {3, 0}},
+        }
+    );
+    // Erasing and appending at end still produces forward-only changes.
+    validate(
+        /*line=*/2,
+        "changed-line3\n"
+        "added-line4\n"
+        "added-line5\n",
+        BufferRange{{2, 0}, {5, 0}},
+        {
+            Change{Change::Erase,  {2, 0}, {3, 0}},
+            Change{Change::Insert, {2, 0}, {5, 0}},
+        }
+    );
+    // Same result when append is missing newline.
+    validate(
+        /*line=*/2,
+        "changed-line3\n"
+        "added-line4\n"
+        "added-line5-missing-eol",
+        BufferRange{{2, 0}, {5, 0}},
+        {
+            Change{Change::Erase,  {2, 0}, {3, 0}},
+            Change{Change::Insert, {2, 0}, {5, 0}},
+        }
+    );
+}};
 
 template<bool replace>
 void pipe(Context& context, NormalParams params)
@@ -557,7 +696,8 @@ void pipe(Context& context, NormalParams params)
         prompt, {}, default_command, context.faces()["Prompt"],
         PromptFlags::DropHistoryEntriesWithBlankPrefix, '|',
         shell_complete,
-        [default_command](StringView cmdline, PromptEvent event, Context& context)
+        [default_command, selection_edition=ScopedSelectionEdition(context)]
+        (StringView cmdline, PromptEvent event, Context& context)
         {
             if (event != PromptEvent::Validate)
                 return;
@@ -569,52 +709,67 @@ void pipe(Context& context, NormalParams params)
                 return;
 
             Buffer& buffer = context.buffer();
-            SelectionList selections = context.selections();
             if (replace)
             {
+                buffer.throw_if_read_only();
                 ScopedEdition edition(context);
                 ForwardChangesTracker changes_tracker;
                 size_t timestamp = buffer.timestamp();
-                Vector<Selection> new_sels;
+                SelectionList selections = context.selections();
                 for (auto& sel : selections)
                 {
-                    const auto beg = changes_tracker.get_new_coord_tolerant(sel.min());
-                    const auto end = changes_tracker.get_new_coord_tolerant(sel.max());
+                    const auto first = changes_tracker.get_new_coord_tolerant(sel.min());
+                    const auto last = changes_tracker.get_new_coord_tolerant(sel.max());
 
-                    String in = buffer.string(beg, buffer.char_next(end));
-                    const bool insert_eol = in.back() != '\n';
-                    if (insert_eol)
-                        in += '\n';
+                    Vector<StringDataPtr> keep_alive;
+                    Vector<StringView> in_lines;
+                    for (auto line = first.line; line <= last.line; ++line)
+                    {
+                        auto& storage = buffer.line_storage(line);
+                        keep_alive.push_back(storage);
+                        auto content = storage->strview();;
+                        if (line == last.line)
+                            content = content.substr(0, last.column + utf8::codepoint_size(content[last.column]));
+                        if (line == first.line)
+                            content = content.substr(first.column);
+                        in_lines.push_back(content);
+                    }
 
                     // Needed in case we read selections inside the cmdline
-                    context.selections_write_only().set({keep_direction(Selection{beg, end}, sel)}, 0);
+                    context.selections_write_only().set({keep_direction(Selection{first, last}, sel)}, 0);
 
                     String out = ShellManager::instance().eval(
-                        cmdline, context, in,
-                        ShellManager::Flags::WaitForStdout).first;
+                        cmdline, context,
+                        [it = in_lines.begin(), end = in_lines.end()]() mutable {
+                            return (it != end) ? *it++ : StringView{};
+                        }, ShellManager::Flags::WaitForStdout).first;
 
-                    if (insert_eol)
+                    if (in_lines.back().back() != '\n' and not out.empty() and out.back() == '\n')
+                        out.resize(out.length()-1, 0);
+
+                    auto [new_first, new_end] = apply_diff(buffer, first, in_lines, out);
+                    if (new_first != new_end)
                     {
-                        in.resize(in.length()-1, 0);
-                        if (not out.empty() and out.back() == '\n')
-                            out.resize(out.length()-1, 0);
+                        auto& min = sel.min();
+                        auto& max = sel.max();
+                        min = new_first;
+                        max = buffer.char_prev(new_end);
                     }
-                    auto new_end = apply_diff(buffer, beg, in, out);
-                    if (new_end != beg)
-                        new_sels.push_back(keep_direction({beg, buffer.char_prev(new_end), std::move(sel.captures())}, sel));
                     else
                     {
                         if (new_end != BufferCoord{})
                             new_end = buffer.char_prev(new_end);
-                        new_sels.push_back({new_end, new_end, std::move(sel.captures())});
+                        sel.set(new_end);
                     }
 
                     changes_tracker.update(buffer, timestamp);
                 }
-                context.selections_write_only().set(std::move(new_sels), selections.main_index());
+                selections.force_timestamp(timestamp);
+                context.selections_write_only() = std::move(selections);
             }
             else
             {
+                SelectionList& selections = context.selections();
                 const auto old_main = selections.main_index();
                 for (int i = 0; i < selections.size(); ++i)
                 {
@@ -646,6 +801,7 @@ void erase_selections(Context& context, NormalParams params)
         RegisterManager::instance()[reg].set(context, context.selections_content());
     }
     ScopedEdition edition(context);
+    ScopedSelectionEdition selection_edition{context};
     context.selections().erase();
 }
 
@@ -660,21 +816,16 @@ void change(Context& context, NormalParams params)
     enter_insert_mode<InsertMode::Replace>(context, params);
 }
 
-enum class PasteMode
-{
-    Append,
-    Insert,
-    Replace
-};
-
-BufferCoord paste_pos(Buffer& buffer, const Selection& sel, PasteMode mode, bool linewise)
+BufferCoord paste_pos(Buffer& buffer, BufferCoord min, BufferCoord max, PasteMode mode, bool linewise)
 {
     switch (mode)
     {
         case PasteMode::Append:
-            return linewise ? std::min(buffer.line_count(), sel.max().line+1) : buffer.char_next(sel.max());
+            if (buffer.is_end(max))
+                return max;
+            return linewise ? std::min(buffer.line_count(), max.line+1) : buffer.char_next(max);
         case PasteMode::Insert:
-            return linewise ? sel.min().line : sel.min();
+            return linewise ? min.line : min;
         default:
             kak_assert(false);
             return {};
@@ -686,19 +837,24 @@ void paste(Context& context, NormalParams params)
 {
     const char reg = params.reg ? params.reg : '"';
     auto strings = RegisterManager::instance()[reg].get(context);
-    const bool linewise = any_of(strings, [](StringView str) {
+    const bool linewise = all_of(strings, [](StringView str) {
         return not str.empty() and str.back() == '\n';
     });
 
     auto& buffer = context.buffer();
     ScopedEdition edition(context);
-    context.selections().for_each([&](size_t index, Selection& sel) {
-        auto& str = strings[std::min(strings.size()-1, index)];
-        if (mode == PasteMode::Replace)
-            replace(buffer, sel, str);
-        else
-            insert(buffer, sel, paste_pos(buffer, sel, mode, linewise), str);
-    });
+    ScopedSelectionEdition selection_edition{context};
+    context.selections().for_each([&, last=BufferCoord{}](size_t index, Selection& sel) mutable {
+        auto& str = strings[index % strings.size()];
+        auto& min = sel.min();
+        auto& max = sel.max();
+        BufferRange range = (mode == PasteMode::Replace) ?
+            buffer.replace(min, buffer.char_next(max), str)
+          : buffer.insert(paste_pos(buffer, min, std::max(max, last), mode, linewise), str);
+        min = range.begin;
+        max = range.end > range.begin ? buffer.char_prev(range.end) : range.begin;
+        last = max;
+    }, mode == PasteMode::Append);
 }
 
 template<PasteMode mode>
@@ -706,43 +862,43 @@ void paste_all(Context& context, NormalParams params)
 {
     const char reg = params.reg ? params.reg : '"';
     auto strings = RegisterManager::instance()[reg].get(context);
-    bool linewise = false;
     String all;
-    Vector<ByteCount> offsets;
+    Vector<std::pair<ByteCount, ByteCount>> offsets;
     for (auto& str : strings)
     {
         if (str.empty())
             continue;
 
-        if (str.back() == '\n')
-            linewise = true;
         all += str;
-        offsets.push_back(all.length());
+        ByteCount cursor_offset = utf8::previous(str.end(), str.begin()) - str.begin();
+        offsets.emplace_back(cursor_offset, str.length());
     }
+    const bool linewise = all_of(strings, [](StringView str) {
+        return not str.empty() and str.back() == '\n';
+    });
 
     if (offsets.empty())
         throw runtime_error("nothing to paste");
 
     Buffer& buffer = context.buffer();
     Vector<Selection> result;
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     {
         ScopedEdition edition(context);
         selections.for_each([&](size_t, const Selection& sel) {
             auto range = (mode == PasteMode::Replace) ?
                 buffer.replace(sel.min(), buffer.char_next(sel.max()), all)
-              : buffer.insert(paste_pos(buffer, sel, mode, linewise), all);
+              : buffer.insert(paste_pos(buffer, sel.min(), sel.max(), mode, linewise), all);
 
-            ByteCount pos_offset = 0;
             BufferCoord pos = range.begin;
-            for (auto offset : offsets)
+            for (auto [cursor_offset, length] : offsets)
             {
-                BufferCoord end = buffer.advance(pos, offset - pos_offset - 1);
-                result.emplace_back(pos, end);
-                pos = buffer.next(end);
-                pos_offset = offset;
+                BufferCoord cursor = buffer.advance(pos, cursor_offset);
+                result.emplace_back(pos, cursor);
+                pos = buffer.advance(cursor, length - cursor_offset);
             }
-        });
+        }, mode == PasteMode::Append);
     }
     selections = std::move(result);
 }
@@ -757,7 +913,8 @@ void insert_output(Context& context, NormalParams params)
         prompt, {}, default_command, context.faces()["Prompt"],
         PromptFlags::DropHistoryEntriesWithBlankPrefix, '|',
         shell_complete,
-        [default_command](StringView cmdline, PromptEvent event, Context& context)
+        [default_command, selection_edition=ScopedSelectionEdition(context)]
+        (StringView cmdline, PromptEvent event, Context& context)
         {
             if (event != PromptEvent::Validate)
                 return;
@@ -779,9 +936,12 @@ void insert_output(Context& context, NormalParams params)
                     cmdline, context, content(context.buffer(), sel),
                     ShellManager::Flags::WaitForStdout);
 
-                insert(buffer, sel, paste_pos(buffer, sel, mode, false), out);
-            });
-
+                auto& min = sel.min();
+                auto& max = sel.max();
+                auto range = insert(buffer, sel, paste_pos(buffer, min, max, mode, false), out);
+                min = range.begin;
+                max = range.end > range.begin ? buffer.char_prev(range.end) : range.begin;
+            }, mode == PasteMode::Append);
             selections.set_main_index(old_main);
         });
 }
@@ -792,17 +952,17 @@ constexpr RegexCompileFlags direction_flags(RegexMode mode)
         RegexCompileFlags::None : RegexCompileFlags::Backward | RegexCompileFlags::NoForward;
 }
 
-template<RegexMode mode = RegexMode::Forward, typename T>
-void regex_prompt(Context& context, String prompt, char reg, T func)
+template<typename Func>
+void regex_prompt(Context& context, String prompt, char reg, RegexMode mode, Func func)
 {
-    static_assert(is_direction(mode));
+    kak_assert(is_direction(mode));
     DisplayCoord position = context.has_window() ? context.window().position() : DisplayCoord{};
     SelectionList selections = context.selections();
     auto default_regex = RegisterManager::instance()[reg].get_main(context, context.selections().main_index());
     context.input_handler().prompt(
         std::move(prompt), {}, default_regex, context.faces()["Prompt"],
         PromptFlags::Search, reg,
-        [](const Context& context, CompletionFlags, StringView regex, ByteCount pos) -> Completions {
+        [](const Context& context, StringView regex, ByteCount pos) -> Completions {
             auto current_word = [](StringView s) {
                 auto it = s.end();
                 while (it != s.begin() and is_word(*(it-1)))
@@ -812,7 +972,7 @@ void regex_prompt(Context& context, String prompt, char reg, T func)
                     return res;
 
                 int backslashes = 0;
-                for (auto bs = it; bs != s.begin() && *(bs-1) == '\\'; --bs)
+                for (auto bs = it; bs != s.begin() and *(bs-1) == '\\'; --bs)
                     ++backslashes;
                 return (backslashes % 2 == 1) ? res.substr(1_byte) : res;
             };
@@ -826,7 +986,9 @@ void regex_prompt(Context& context, String prompt, char reg, T func)
                        [&](auto&& m) { candidates.push_back(m.candidate().str()); return true; });
             return {(int)(word.begin() - regex.begin()), pos,  std::move(candidates) };
         },
-        [=, func=T(std::move(func))](StringView str, PromptEvent event, Context& context) mutable {
+        [=, func=std::move(func), saved_reg=RegisterManager::instance()[reg].save(context),
+         selection_edition=ScopedSelectionEdition(context)]
+        (StringView str, PromptEvent event, Context& context) mutable {
             try
             {
                 if (event != PromptEvent::Change and context.has_client())
@@ -841,16 +1003,25 @@ void regex_prompt(Context& context, String prompt, char reg, T func)
                         context.window().set_position(position);
 
                     context.input_handler().set_prompt_face(context.faces()["Prompt"]);
+                    RegisterManager::instance()[reg].restore(context, saved_reg);
                 }
 
-                if (not incsearch and event == PromptEvent::Change)
-                    return;
-
-                if (event == PromptEvent::Validate)
+                switch (event)
+                {
+                case PromptEvent::Abort: return;
+                case PromptEvent::Change:
+                    if (not incsearch)
+                        return;
+                    if (not str.empty())
+                        RegisterManager::instance()[reg].set(context, str.str());
+                    break;
+                case PromptEvent::Validate:
+                    if (not str.empty())
+                        RegisterManager::instance()[reg].set(context, str.str());
                     context.push_jump();
-
-                if (not str.empty() or event == PromptEvent::Validate)
-                    func(Regex{str.empty() ? default_regex : str, direction_flags(mode)}, event, context);
+                    break;
+                }
+                func(Regex{str.empty() ? default_regex : str, direction_flags(mode)}, event, context);
             }
             catch (regex_error& err)
             {
@@ -870,20 +1041,18 @@ void regex_prompt(Context& context, String prompt, char reg, T func)
         });
 }
 
-template<RegexMode mode>
-void select_next_matches(Context& context, const Regex& regex, int count)
+void select_next_matches(Context& context, const Regex& regex, RegexMode mode, int count)
 {
      auto& selections = context.selections();
      do {
          bool wrapped = false;
          for (auto& sel : selections)
-             sel = keep_direction(find_next_match<mode>(context, sel, regex, wrapped), sel);
+             sel = keep_direction(find_next_match(context, sel, regex, mode, wrapped), sel);
          selections.sort_and_merge_overlapping();
      } while (--count > 0);
 }
 
-template<RegexMode mode>
-void extend_to_next_matches(Context& context, const Regex& regex, int count)
+void extend_to_next_matches(Context& context, const Regex& regex, RegexMode mode, int count)
 {
      Vector<Selection> new_sels;
      auto& selections = context.selections();
@@ -892,13 +1061,13 @@ void extend_to_next_matches(Context& context, const Regex& regex, int count)
          size_t main_index = selections.main_index();
          for (auto& sel : selections)
          {
-             auto new_sel = find_next_match<mode>(context, sel, regex, wrapped);
+             auto new_sel = find_next_match(context, sel, regex, mode, wrapped);
              if (not wrapped)
              {
                  new_sels.push_back(sel);
                  merge_selections(new_sels.back(), new_sel);
              }
-             else if (new_sels.size() <= main_index)
+             else if (new_sels.size() <= main_index and main_index != 0)
                  --main_index;
          }
          if (new_sels.empty())
@@ -909,43 +1078,36 @@ void extend_to_next_matches(Context& context, const Regex& regex, int count)
      } while (--count > 0);
 }
 
-template<SelectMode mode, RegexMode regex_mode>
-void search(Context& context, NormalParams params)
+void search(Context& context, NormalParams params, SelectMode mode, RegexMode regex_mode)
 {
-    static_assert(is_direction(regex_mode));
-    constexpr StringView prompt = mode == SelectMode::Extend ?
+    kak_assert(is_direction(regex_mode));
+    const StringView prompt = mode == SelectMode::Extend ?
         (regex_mode & RegexMode::Forward ? "search (extend):" : "reverse search (extend):")
       : (regex_mode & RegexMode::Forward ? "search:"          : "reverse search:");
 
     const char reg = to_lower(params.reg ? params.reg : '/');
     const int count = params.count;
 
-    regex_prompt<regex_mode>(context, prompt.str(), reg,
-                 [reg, count, saved_reg = RegisterManager::instance()[reg].save(context)]
-                 (const Regex& regex, PromptEvent event, Context& context) {
-                     RegisterManager::instance()[reg].restore(context, saved_reg);
-                     if (event == PromptEvent::Abort)
-                         return;
-                     RegisterManager::instance()[reg].set(context, regex.str());
-
+    regex_prompt(context, prompt.str(), reg, regex_mode,
+                 [=](const Regex& regex, PromptEvent event, Context& context) {
                      if (regex.empty() or regex.str().empty())
                          return;
 
                      if (mode == SelectMode::Extend)
-                         extend_to_next_matches<regex_mode>(context, regex, count);
+                         extend_to_next_matches(context, regex, regex_mode, count);
                      else
-                         select_next_matches<regex_mode>(context, regex, count);
+                         select_next_matches(context, regex, regex_mode, count);
                  });
 }
 
-template<SelectMode mode, RegexMode regex_mode>
-void search_next(Context& context, NormalParams params)
+void search_next(Context& context, NormalParams params, SelectMode mode, RegexMode regex_mode)
 {
     const char reg = to_lower(params.reg ? params.reg : '/');
-    StringView str = RegisterManager::instance()[reg].get(context).back();
+    StringView str = RegisterManager::instance()[reg].get(context).front();
     if (not str.empty())
     {
         Regex regex{str, direction_flags(regex_mode)};
+        ScopedSelectionEdition selection_edition{context};
         auto& selections = context.selections();
         bool main_wrapped = false;
         do {
@@ -953,12 +1115,12 @@ void search_next(Context& context, NormalParams params)
             if (mode == SelectMode::Replace)
             {
                 auto& sel = selections.main();
-                sel = keep_direction(find_next_match<regex_mode>(context, sel, regex, wrapped), sel);
+                sel = keep_direction(find_next_match(context, sel, regex, regex_mode, wrapped), sel);
             }
             else if (mode == SelectMode::Append)
             {
                 auto sel = keep_direction(
-                    find_next_match<regex_mode>(context, selections.main(), regex, wrapped),
+                    find_next_match(context, selections.main(), regex, regex_mode, wrapped),
                     selections.main());
                 selections.push_back(std::move(sel));
                 selections.set_main_index(selections.size() - 1);
@@ -984,7 +1146,7 @@ void use_selection_as_search_pattern(Context& context, NormalParams params)
                       smart and is_bow(buffer, beg) ? "\\b" : "",
                       escape(buffer.string(beg, end), "^$\\.*+?()[]{}|", '\\'),
                       smart and is_eow(buffer, end) ? "\\b" : "");
-    });
+    }) | gather<HashSet<String>>();
     String pattern = join(patterns, '|', false);
 
     const char reg = to_lower(params.reg ? params.reg : '/');
@@ -996,8 +1158,8 @@ void use_selection_as_search_pattern(Context& context, NormalParams params)
     RegisterManager::instance()[reg].set(context, {pattern});
 
     // Hack, as Window do not take register state into account
-    if (context.has_window())
-        context.window().force_redraw();
+    if (context.has_client())
+        context.client().force_redraw();
 }
 
 void select_regex(Context& context, NormalParams params)
@@ -1006,15 +1168,8 @@ void select_regex(Context& context, NormalParams params)
     const int capture = params.count;
     auto prompt = capture ? format("select (capture {}):", capture) :  "select:"_str;
 
-    regex_prompt(context, std::move(prompt), reg,
-                 [reg, capture, saved_reg = RegisterManager::instance()[reg].save(context)]
-                 (Regex ex, PromptEvent event, Context& context) {
-        RegisterManager::instance()[reg].restore(context, saved_reg);
-        if (event == PromptEvent::Abort)
-            return;
-        if (not context.history_disabled())
-            RegisterManager::instance()[reg].set(context, ex.str());
-
+    regex_prompt(context, std::move(prompt), reg, RegexMode::Forward,
+                 [capture](Regex ex, PromptEvent event, Context& context) {
         auto& selections = context.selections();
         auto& buffer = selections.buffer();
         if (not ex.empty() and not ex.str().empty())
@@ -1028,15 +1183,8 @@ void split_regex(Context& context, NormalParams params)
     const int capture = params.count;
     auto prompt = capture ? format("split (on capture {}):", (int)capture) :  "split:"_str;
 
-    regex_prompt(context, std::move(prompt), reg,
-                 [reg, capture, saved_reg = RegisterManager::instance()[reg].save(context)]
-                 (Regex ex, PromptEvent event, Context& context) {
-        RegisterManager::instance()[reg].restore(context, saved_reg);
-        if (event == PromptEvent::Abort)
-            return;
-        if (not context.history_disabled())
-            RegisterManager::instance()[reg].set(context, ex.str());
-
+    regex_prompt(context, std::move(prompt), reg, RegexMode::Forward,
+                 [capture](Regex ex, PromptEvent event, Context& context) {
         auto& selections = context.selections();
         auto& buffer = selections.buffer();
         if (not ex.empty() and not ex.str().empty())
@@ -1047,6 +1195,7 @@ void split_regex(Context& context, NormalParams params)
 void split_lines(Context& context, NormalParams params)
 {
     const LineCount count{params.count == 0 ? 1 : params.count};
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     auto& buffer = context.buffer();
     Vector<Selection> res;
@@ -1073,6 +1222,7 @@ void split_lines(Context& context, NormalParams params)
 
 void select_boundaries(Context& context, NormalParams)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     Vector<Selection> res;
     for (auto& sel : selections)
@@ -1088,6 +1238,7 @@ void join_lines_select_spaces(Context& context, NormalParams)
 {
     auto& buffer = context.buffer();
     Vector<Selection> selections;
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
     {
         const LineCount min_line = sel.min().line;
@@ -1111,8 +1262,9 @@ void join_lines_select_spaces(Context& context, NormalParams)
 
 void join_lines(Context& context, NormalParams params)
 {
+    ScopedSelectionEdition selection_edition{context};
     SelectionList sels{context.selections()};
-    auto restore_sels = on_scope_end([&]{
+    auto restore_sels = OnScopeEnd([&]{
         sels.update();
         context.selections_write_only() = std::move(sels);
     });
@@ -1127,15 +1279,9 @@ void keep(Context& context, NormalParams params)
 
     const char reg = to_lower(params.reg ? params.reg : '/');
 
-    regex_prompt(context, prompt.str(), reg,
-                 [reg, saved_reg = RegisterManager::instance()[reg].save(context)]
+    regex_prompt(context, prompt.str(), reg, RegexMode::Forward,
+                 [selection_edition=ScopedSelectionEdition(context)]
                  (const Regex& regex, PromptEvent event, Context& context) {
-        RegisterManager::instance()[reg].restore(context, saved_reg);
-        if (event == PromptEvent::Abort)
-            return;
-        if (not context.history_disabled())
-            RegisterManager::instance()[reg].set(context, regex.str());
-
         if (regex.empty() or regex.str().empty())
             return;
 
@@ -1150,7 +1296,7 @@ void keep(Context& context, NormalParams params)
             const auto flags = match_flags(is_bol(begin.coord()), false,
                                            is_bow(buffer, begin.coord()),
                                            is_eow(buffer, end.coord()));
-            if (regex_search(begin, end, begin, end, regex, flags) == matching)
+            if (regex_search(begin, end, begin, end, regex, flags, EventManager::handle_urgent_events) == matching)
                 keep.push_back(sel);
         }
         if (keep.empty())
@@ -1165,7 +1311,8 @@ void keep_pipe(Context& context, NormalParams params)
     context.input_handler().prompt(
         "keep pipe:", {}, default_command, context.faces()["Prompt"],
         PromptFlags::DropHistoryEntriesWithBlankPrefix, '|', shell_complete,
-        [default_command](StringView cmdline, PromptEvent event, Context& context) {
+        [default_command, selection_edition=ScopedSelectionEdition(context)]
+        (StringView cmdline, PromptEvent event, Context& context) {
             if (event != PromptEvent::Validate)
                 return;
 
@@ -1208,8 +1355,10 @@ void indent(Context& context, NormalParams params)
     CharCount indent_width = context.options()["indentwidth"].get<int>();
     String indent = indent_width == 0 ? String{'\t', count} : String{' ', indent_width * count};
 
+    ScopedEdition edition(context);
     auto& buffer = context.buffer();
     LineCount last_line = 0;
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
     {
         for (auto line = std::max(last_line, sel.min().line); line < sel.max().line+1; ++line)
@@ -1234,6 +1383,7 @@ void deindent(Context& context, NormalParams params)
 
     auto& buffer = context.buffer();
     LineCount last_line = 0;
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
     {
         for (auto line = std::max(sel.min().line, last_line);
@@ -1266,43 +1416,68 @@ void deindent(Context& context, NormalParams params)
     }
 }
 
-template<ObjectFlags flags, SelectMode mode = SelectMode::Replace>
-void select_object(Context& context, NormalParams params)
+void select_object(Context& context, NormalParams params, ObjectFlags flags, SelectMode mode = SelectMode::Replace)
 {
-    auto get_title = [] {
+    auto get_title = [&] {
         const auto whole_flags = (ObjectFlags::ToBegin | ObjectFlags::ToEnd);
         const bool whole = (flags & whole_flags) == whole_flags;
-        return format("{} {}{}surrounding object{}",
+        return format("{} {}{}{} object{}",
                       mode == SelectMode::Extend ? "extend" : "select",
                       whole ? "" : "to ",
                       flags & ObjectFlags::Inner ? "inner " : "",
+                      flags & ObjectFlags::Nested ? "nested" : "surrounding",
                       whole ? "" : (flags & ObjectFlags::ToBegin ? " begin" : " end"));
     };
 
     on_next_key_with_autoinfo(context,"text-object",  KeymapMode::Object,
-                             [params](Key key, Context& context) {
+                             [=](Key key, Context& context) {
         if (key == Key::Escape)
             return;
 
+        const bool nested = flags & ObjectFlags::Nested;
         const int count = params.count <= 0 ? 0 : params.count - 1;
+        auto select_nested_and_set_last = [count, flags](Context& context, auto&& func) {
+            context.set_last_select(
+                [=](Context& context){
+                    ScopedSelectionEdition selection_edition{context};
+                    context.selections() = func(context, count, flags);
+                });
+            ScopedSelectionEdition selection_edition{context};
+            context.selections() = func(context, count, flags);
+        };
+
         static constexpr struct ObjectType
         {
             Key key;
             Optional<Selection> (*func)(const Context&, const Selection&, int, ObjectFlags);
+            Vector<Selection> (*nested_func)(const Context&, int, ObjectFlags);
         } selectors[] = {
-            { 'w', select_word<Word> },
-            { alt('w'), select_word<WORD> },
-            { 's', select_sentence },
-            { 'p', select_paragraph },
-            { Key::Space, select_whitespaces },
-            { 'i', select_indent },
-            { 'n', select_number },
-            { 'u', select_argument },
+            { 'w', select_word<Word>, select_nested_words<Word> },
+            { alt('w'), select_word<WORD>, select_nested_words<WORD> },
+            { 's', select_sentence, select_nested_sentences },
+            { 'p', select_paragraph, select_nested_paragraphs },
+            { Key::Space, select_whitespaces, select_nested_whitespaces },
+            { 'i', select_indent, select_nested_indents },
+            { 'n', select_number, select_nested_numbers },
+            { 'u', select_argument, select_nested_arguments },
         };
         auto obj_it = find(selectors | transform(&ObjectType::key), key).base();
         if (obj_it != std::end(selectors))
-            return select_and_set_last<mode>(
-                context, std::bind(obj_it->func, _1, _2, count, flags));
+        {
+            if (nested)
+                return select_nested_and_set_last(context, obj_it->nested_func);
+            else
+                return select_and_set_last(
+                    context, mode, [=](Context& context, Selection& sel) { return obj_it->func(context, sel, count, flags); });
+        }
+
+        static constexpr auto regex_selector = [=](StringView open, StringView close, int count, ObjectFlags flags) {
+            return [open=Regex{open, RegexCompileFlags::Backward},
+                    close=Regex{close, RegexCompileFlags::Backward},
+                    count, flags](Context& context, Selection& sel) {
+                return select_surrounding(context, sel, open, close, count, flags);
+            };
+        };
 
         if (key == 'c')
         {
@@ -1315,7 +1490,7 @@ void select_object(Context& context, NormalParams params)
             context.input_handler().prompt(
                 "object desc:", {}, {}, context.faces()["Prompt"],
                 PromptFlags::None, '_', complete_nothing,
-                [count,info](StringView cmdline, PromptEvent event, Context& context) {
+                [count,info,mode,nested,flags,select_nested_and_set_last](StringView cmdline, PromptEvent event, Context& context) {
                     if (event != PromptEvent::Change)
                         hide_auto_info_ifn(context, info);
                     if (event != PromptEvent::Validate)
@@ -1323,17 +1498,19 @@ void select_object(Context& context, NormalParams params)
 
                     struct error : runtime_error { error(size_t) : runtime_error{"desc parsing failed, expected <open>,<close>"} {} };
 
-                    auto params = cmdline | split<StringView>(',', '\\') |
-                        transform(unescape<',', '\\'>) | static_gather<error, 2>();
-
+                    auto params = cmdline | split<StringView>(',', '\\')
+                                          | transform(unescape<',', '\\'>)
+                                          | static_gather<error, 2>();
                     if (params[0].empty() or params[1].empty())
                         throw error{0};
 
-                    select_and_set_last<mode>(
-                        context, std::bind(select_surrounding, _1, _2,
-                                           Regex{params[0], RegexCompileFlags::Backward},
-                                           Regex{params[1], RegexCompileFlags::Backward},
-                                           count, flags));
+                    if (nested)
+                        return select_nested_and_set_last(context, [open=Regex{params[0]},close=Regex{params[1]}](Context& context, int count, ObjectFlags flags) {
+                            return open == close ? regex_select_nested(context, open, flags)
+                                                 : regex_select_nested(context, open, close, count, flags);
+                        });
+                    else
+                        select_and_set_last(context, mode, regex_selector(params[0], params[1], count, flags));
                 });
             return;
         }
@@ -1350,10 +1527,10 @@ void select_object(Context& context, NormalParams params)
             return;
         }
 
-        static constexpr struct SurroundingPair
+        static constexpr struct
         {
-            char opening;
-            char closing;
+            char open;
+            char close;
             char name;
         } surrounding_pairs[] = {
             { '(', ')', 'b' },
@@ -1364,28 +1541,28 @@ void select_object(Context& context, NormalParams params)
             { '\'', '\'', 'q' },
             { '`', '`', 'g' },
         };
-        auto pair_it = find_if(surrounding_pairs,
-                               [key](const SurroundingPair& s) {
-                                   return key == s.opening or key == s.closing or
-                                          (s.name != 0 and key == s.name);
-                               });
-        if (pair_it != std::end(surrounding_pairs))
-            return select_and_set_last<mode>(
-                context, std::bind(select_surrounding, _1, _2,
-                                   Regex{format("\\Q{}", pair_it->opening), RegexCompileFlags::Backward},
-                                   Regex{format("\\Q{}", pair_it->closing), RegexCompileFlags::Backward},
-                                   count, flags));
-
-        if (not key.codepoint())
-            return;
-
-        const Codepoint cp = *key.codepoint();
-        if (is_punctuation(cp, {}))
+        if (auto it = find_if(surrounding_pairs, [key](auto s) { return key == s.open or key == s.close or key == s.name; });
+            it != std::end(surrounding_pairs))
         {
-            auto re = Regex{"\\Q" + to_string(cp), RegexCompileFlags::Backward};
-            return select_and_set_last<mode>(
-                context, std::bind(select_surrounding, _1, _2,
-                                   re, re, count, flags));
+            if (nested)
+                return select_nested_and_set_last(context, [open=Regex{format("\\Q{}", it->open)},close=Regex{format("\\Q{}", it->close)}](Context& context, int count, ObjectFlags flags) {
+                    return open == close ? regex_select_nested(context, open, flags)
+                                         : regex_select_nested(context, open, close, count, flags);
+                });
+            else
+                return select_and_set_last(
+                    context, mode, regex_selector(format("\\Q{}", it->open), format("\\Q{}", it->close), count, flags));
+        }
+
+        if (auto cp = key.codepoint(); cp and is_punctuation(*cp, {}))
+        {
+            auto re = "\\Q" + to_string(*cp);
+            if (nested)
+                return select_nested_and_set_last(context, [re](Context& context, int count, ObjectFlags flags) {
+                    return regex_select_nested(context, Regex{re}, flags);
+                });
+            else
+                return select_and_set_last(context, mode, regex_selector(re, re, count, flags));
         }
     }, get_title(),
     build_autoinfo_for_mapping(context, KeymapMode::Object,
@@ -1408,7 +1585,13 @@ void select_object(Context& context, NormalParams params)
          {{alt(';')},    "run command in object context"}}));
 }
 
-enum Direction { Backward = -1, Forward = 1 };
+template<ObjectFlags flags, SelectMode mode = SelectMode::Replace>
+void select_object(Context& context, NormalParams params)
+{
+    static_assert((not (flags & ObjectFlags::Nested)) or (flags & (ObjectFlags::ToBegin | ObjectFlags::ToEnd)),
+                  "nested selections only can select whole nested objects");
+    return select_object(context, params, flags, mode);
+}
 
 template<Direction direction, bool half = false>
 void scroll(Context& context, NormalParams params)
@@ -1417,12 +1600,13 @@ void scroll(Context& context, NormalParams params)
     const int count = params.count ? params.count : 1;
     const LineCount offset = (window.dimensions().line - 2) / (half ? 2 : 1) * count;
 
-    scroll_window(context, offset * direction);
+    scroll_window(context, offset * direction, OnHiddenCursor::MoveCursorAndAnchor);
 }
 
 template<Direction direction>
 void copy_selections_on_next_lines(Context& context, NormalParams params)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     auto& buffer = context.buffer();
     const ColumnCount tabstop = context.options()["tabstop"].get<int>();
@@ -1476,6 +1660,7 @@ template<Direction direction>
 void rotate_selections(Context& context, NormalParams params)
 {
     const int count = params.count ? params.count : 1;
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     const int index = selections.main_index();
     const int num = selections.size();
@@ -1493,6 +1678,7 @@ void rotate_selections_content(Context& context, NormalParams params)
     if (group == 0 or group > (int)strings.size())
         group = (int)strings.size();
     count = count % group;
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     auto main = strings.begin() + selections.main_index();
     for (auto it = strings.begin(); it != strings.end(); )
@@ -1519,10 +1705,9 @@ enum class SelectFlags
 
 constexpr bool with_bit_ops(Meta::Type<SelectFlags>) { return true; }
 
-template<SelectFlags flags>
-void select_to_next_char(Context& context, NormalParams params)
+void select_to_next_char(Context& context, NormalParams params, SelectFlags flags)
 {
-    auto get_title = [] {
+    auto get_title = [=] {
         return format("{} {} {} char",
                       flags & SelectFlags::Extend ? "extend" : "select",
                       flags & SelectFlags::Inclusive ? "onto" : "to",
@@ -1530,19 +1715,24 @@ void select_to_next_char(Context& context, NormalParams params)
     };
 
     on_next_key_with_autoinfo(context, "to-char", KeymapMode::None,
-                             [params](Key key, Context& context) {
+                             [params, flags](Key key, Context& context) {
         auto cp = key.codepoint();
         if (not cp or key == Key::Escape)
             return;
-        constexpr auto new_flags = flags & SelectFlags::Extend ? SelectMode::Extend
+        auto new_flags = flags & SelectFlags::Extend ? SelectMode::Extend
                                                                : SelectMode::Replace;
-        select_and_set_last<new_flags>(
-            context,
-            std::bind(flags & SelectFlags::Reverse ? select_to_reverse
-                                                   : select_to,
-                      _1, _2, *cp, params.count,
-                      flags & SelectFlags::Inclusive));
+        select_and_set_last(
+            context, new_flags, [cp=*cp, count=params.count, flags] (auto& context, auto& sel) {
+                auto& func = flags & SelectFlags::Reverse ? select_to_reverse : select_to;
+                return func(context, sel, cp, count, flags & SelectFlags::Inclusive);
+            });
     }, get_title(), "enter char to select to");
+}
+
+template<SelectFlags flags>
+void select_to_next_char(Context& context, NormalParams params)
+{
+    select_to_next_char(context, params, flags);
 }
 
 void start_or_end_macro_recording(Context& context, NormalParams params)
@@ -1556,12 +1746,6 @@ void start_or_end_macro_recording(Context& context, NormalParams params)
             throw runtime_error("macros can only use the '@' and alphabetic registers");
         context.input_handler().start_recording(reg);
     }
-}
-
-void end_macro_recording(Context& context, NormalParams)
-{
-    if (context.input_handler().is_recording())
-        context.input_handler().stop_recording();
 }
 
 void replay_macro(Context& context, NormalParams params)
@@ -1580,10 +1764,12 @@ void replay_macro(Context& context, NormalParams params)
         throw runtime_error(format("register '{}' is empty", reg));
 
     running_macros[idx] = true;
-    auto stop = on_scope_end([&]{ running_macros[idx] = false; });
+    auto stop = OnScopeEnd([&]{ running_macros[idx] = false; });
 
     auto keys = parse_keys(reg_val[0]);
     ScopedEdition edition(context);
+    ScopedSelectionEdition selection_edition{context};
+    ScopedSetBool disable_keymaps(context.keymaps_disabled());
     do
     {
         for (auto& key : keys)
@@ -1601,6 +1787,7 @@ void jump(Context& context, NormalParams params)
 
     Buffer* oldbuf = &context.buffer();
     Buffer& buffer = const_cast<Buffer&>(jump.buffer());
+    ScopedSelectionEdition selection_edition{context};
     if (&buffer != oldbuf)
         context.change_buffer(buffer);
     context.selections_write_only() = jump;
@@ -1615,6 +1802,7 @@ void push_selections(Context& context, NormalParams)
 
 void align(Context& context, NormalParams)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     auto& buffer = context.buffer();
     const ColumnCount tabstop = context.options()["tabstop"].get<int>();
@@ -1668,6 +1856,7 @@ void copy_indent(Context& context, NormalParams params)
 {
     int selection = params.count;
     auto& buffer = context.buffer();
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     Vector<LineCount> lines;
     for (auto sel : selections)
@@ -1708,6 +1897,8 @@ void tabs_to_spaces(Context& context, NormalParams params)
     const ColumnCount tabstop = params.count == 0 ? opt_tabstop : params.count;
     Vector<Selection> tabs;
     Vector<String> spaces;
+    ScopedSelectionEdition selection_edition{context};
+    ScopedEdition edition{context};
     for (auto& sel : context.selections())
     {
         for (auto it = buffer.iterator_at(sel.min()),
@@ -1732,6 +1923,8 @@ void spaces_to_tabs(Context& context, NormalParams params)
     const ColumnCount opt_tabstop = context.options()["tabstop"].get<int>();
     const ColumnCount tabstop = params.count == 0 ? opt_tabstop : params.count;
     Vector<Selection> spaces;
+    ScopedSelectionEdition selection_edition{context};
+    ScopedEdition edition{context};
     for (auto& sel : context.selections())
     {
         for (auto it = buffer.iterator_at(sel.min()),
@@ -1764,15 +1957,17 @@ void spaces_to_tabs(Context& context, NormalParams params)
 
 void trim_selections(Context& context, NormalParams)
 {
+    using Utf8It = utf8::iterator<BufferIterator>;
     auto& buffer = context.buffer();
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     Vector<int> to_remove;
 
     for (int i = 0; i < (int)selections.size(); ++i)
     {
         auto& sel = selections[i];
-        auto beg = buffer.iterator_at(sel.min());
-        auto end = buffer.iterator_at(sel.max());
+        auto beg = Utf8It{buffer.iterator_at(sel.min()), buffer};
+        auto end = Utf8It{buffer.iterator_at(sel.max()), buffer};
         while (beg != end and is_blank(*beg))
             ++beg;
         while (beg != end and is_blank(*end))
@@ -1782,8 +1977,8 @@ void trim_selections(Context& context, NormalParams)
             to_remove.push_back(i);
         else
         {
-            sel.min() = beg.coord();
-            sel.max() = end.coord();
+            sel.min() = beg.base().coord();
+            sel.max() = end.base().coord();
         }
     }
 
@@ -1793,7 +1988,7 @@ void trim_selections(Context& context, NormalParams)
         selections.remove(i);
 }
 
-SelectionList read_selections_from_register(char reg, Context& context)
+SelectionList read_selections_from_register(char reg, const Context& context)
 {
     if (not is_basic_alpha(reg) and reg != '^')
         throw runtime_error("selections can only be saved to the '^' and alphabetic registers");
@@ -1815,7 +2010,7 @@ SelectionList read_selections_from_register(char reg, Context& context)
     const auto buffer_name = StringView{ content[0].begin (), end_content[1].begin () - 1 };
     Buffer& buffer = BufferManager::instance().get_buffer(buffer_name);
 
-    return selection_list_from_strings(buffer, ColumnType::Byte, content | skip(1), timestamp, main);
+    return selection_list_from_strings(buffer, ColumnType::Byte, content.subrange(1), timestamp, main);
 }
 
 enum class CombineOp
@@ -1882,40 +2077,42 @@ void combine_selections(Context& context, SelectionList list, Func func, StringV
     if (&context.buffer() != &list.buffer())
         throw runtime_error{"cannot combine selections from different buffers"};
 
-    on_next_key_with_autoinfo(context, "combine-selections", KeymapMode::None,
+    on_next_key_with_autoinfo(context, "combine-selections", KeymapMode::Combine,
                              [func, list](Key key, Context& context) mutable {
-                                 if (key == Key::Escape)
-                                     return;
+        if (key == Key::Escape)
+            return;
 
-                                 const auto op = key_to_combine_op(key);
-                                 auto& sels = context.selections();
-                                 list.update();
-                                 if (op == CombineOp::Append)
-                                 {
-                                     const auto main_index = list.size() + sels.main_index();
-                                     for (auto& sel : sels)
-                                         list.push_back(sel);
-                                     list.set_main_index(main_index);
-                                     list.sort_and_merge_overlapping();
-                                 }
-                                 else
-                                 {
-                                     if (list.size() != sels.size())
-                                         throw runtime_error{format("the two selection lists don't have the same number of elements ({} vs {})",
-                                                                    list.size(), sels.size())};
-                                     for (int i = 0; i < list.size(); ++i)
-                                         combine_selection(sels.buffer(), list[i], sels[i], op);
-                                     list.set_main_index(sels.main_index());
-                                 }
-                                 func(context, std::move(list));
-                             }, title.str(),
-                             "'a': append lists\n"
-                             "'u': union\n"
-                             "'i': intersection\n"
-                             "'<': select leftmost cursor\n"
-                             "'>': select rightmost cursor\n"
-                             "'+': select longest\n"
-                             "'-': select shortest\n");
+        const auto op = key_to_combine_op(key);
+        ScopedSelectionEdition selection_edition{context};
+        auto& sels = context.selections();
+        list.update();
+        if (op == CombineOp::Append)
+        {
+            const auto main_index = list.size() + sels.main_index();
+            for (auto& sel : sels)
+                list.push_back(sel);
+            list.set_main_index(main_index);
+            list.sort_and_merge_overlapping();
+        }
+        else
+        {
+            if (list.size() != sels.size())
+                throw runtime_error{format("the two selection lists don't have the same number of elements ({} vs {})",
+                                           list.size(), sels.size())};
+            for (int i = 0; i < list.size(); ++i)
+                combine_selection(sels.buffer(), list[i], sels[i], op);
+            list.set_main_index(sels.main_index());
+        }
+        func(context, std::move(list));
+    }, title.str(),
+    build_autoinfo_for_mapping(context, KeymapMode::Combine,
+        {{{'a'}, "append lists"},
+         {{'u'}, "union"},
+         {{'i'}, "intersection"},
+         {{'<'}, "select leftmost cursor"},
+         {{'>'}, "select rightmost cursor"},
+         {{'+'}, "select longest"},
+         {{'-'}, "select shortest"}}));
 }
 
 template<bool combine>
@@ -1941,7 +2138,10 @@ void save_selections(Context& context, NormalParams params)
     };
 
     if (combine and not empty)
+    {
+        ScopedSelectionEdition selection_edition{context};
         combine_selections(context, read_selections_from_register(reg, context), save_to_reg, "combine selections to register");
+    }
     else
         save_to_reg(context, context.selections());
 }
@@ -1951,6 +2151,8 @@ void restore_selections(Context& context, NormalParams params)
 {
     const char reg = to_lower(params.reg ? params.reg : '^');
     auto selections = read_selections_from_register(reg, context);
+
+    ScopedSelectionEdition selection_edition{context};
 
     auto set_selections = [reg](Context& context, SelectionList sels) {
         auto size = sels.size();
@@ -2021,20 +2223,29 @@ void move_in_history(Context& context, NormalParams params)
                             history_id, max_history_id));
 }
 
+template<Direction direction>
+void undo_selection_change(Context& context, NormalParams params)
+{
+    int count = std::max(1, params.count);
+    while (count--)
+        context.undo_selection_change<direction>();
+}
+
 void exec_user_mappings(Context& context, NormalParams params)
 {
     on_next_key_with_autoinfo(context, "user-mapping", KeymapMode::None,
                              [params](Key key, Context& context) mutable {
-        if (not context.keymaps().is_mapped(key, KeymapMode::User))
+        auto* mapping = context.keymaps().get_mapping(key, KeymapMode::User);
+        if (not mapping)
             return;
 
-        auto& mapping = context.keymaps().get_mapping(key, KeymapMode::User);
         ScopedSetBool disable_keymaps(context.keymaps_disabled());
 
         InputHandler::ScopedForceNormal force_normal{context.input_handler(), params};
 
         ScopedEdition edition(context);
-        for (auto& key : mapping.keys)
+        ScopedSelectionEdition selection_edition{context};
+        for (auto& key : auto(mapping->keys)) // copy to allow reentrant unmap
             context.input_handler().handle_key(key);
     }, "user mapping",
     build_autoinfo_for_mapping(context, KeymapMode::User, {}));
@@ -2046,6 +2257,7 @@ void add_empty_line(Context& context, NormalParams params)
     int count = std::max(params.count, 1);
     String new_lines{'\n', CharCount{count}};
     auto& buffer = context.buffer();
+    ScopedSelectionEdition selection_edition{context};
     auto& sels = context.selections();
     ScopedEdition edition{context};
     for (int i = 0; i < sels.size(); ++i)
@@ -2064,6 +2276,7 @@ public:
     void operator() (Context& context, NormalParams params)
     {
         ScopedEdition edition(context);
+        ScopedSelectionEdition selection_edition{context};
         do { m_func(context, {0, params.reg}); } while(--params.count > 0);
     }
 private:
@@ -2074,33 +2287,43 @@ template<void (*func)(Context&, NormalParams)>
 void repeated(Context& context, NormalParams params)
 {
     ScopedEdition edition(context);
+    ScopedSelectionEdition selection_edition{context};
     do { func(context, {0, params.reg}); } while(--params.count > 0);
 }
 
-template<typename Type, Direction direction, SelectMode mode = SelectMode::Replace>
-void move_cursor(Context& context, NormalParams params)
+template<typename Type>
+void move_cursor(Context& context, NormalParams params, Direction direction, SelectMode mode)
 {
     kak_assert(mode == SelectMode::Replace or mode == SelectMode::Extend);
     const Type offset{direction * std::max(params.count,1)};
     const ColumnCount tabstop = context.options()["tabstop"].get<int>();
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     for (auto& sel : selections)
     {
-        auto cursor = context.buffer().offset_coord(sel.cursor(), offset, tabstop, true);
+        auto cursor = context.buffer().offset_coord(sel.cursor(), offset, tabstop);
         sel.anchor() = mode == SelectMode::Extend ? sel.anchor() : cursor;
         sel.cursor() = cursor;
     }
     selections.sort_and_merge_overlapping();
 }
 
+template<typename Type, Direction direction, SelectMode mode = SelectMode::Replace>
+void move_cursor(Context& context, NormalParams params)
+{
+    move_cursor<Type>(context, params, direction, mode);
+}
+
 void select_whole_buffer(Context& context, NormalParams)
 {
     auto& buffer = context.buffer();
+    ScopedSelectionEdition selection_edition{context};
     context.selections_write_only() = SelectionList{buffer, {{0,0}, {buffer.back_coord(), max_column}}};
 }
 
 void keep_selection(Context& context, NormalParams p)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     const int index = p.count ? p.count-1 : selections.main_index();
     if (index >= selections.size())
@@ -2112,6 +2335,7 @@ void keep_selection(Context& context, NormalParams p)
 
 void remove_selection(Context& context, NormalParams p)
 {
+    ScopedSelectionEdition selection_edition{context};
     auto& selections = context.selections();
     const int index = p.count ? p.count-1 : selections.main_index();
     if (index >= selections.size())
@@ -2125,12 +2349,14 @@ void remove_selection(Context& context, NormalParams p)
 
 void clear_selections(Context& context, NormalParams)
 {
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
         sel.anchor() = sel.cursor();
 }
 
 void flip_selections(Context& context, NormalParams)
 {
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
     {
         const BufferCoord tmp = sel.anchor();
@@ -2142,6 +2368,7 @@ void flip_selections(Context& context, NormalParams)
 
 void ensure_forward(Context& context, NormalParams)
 {
+    ScopedSelectionEdition selection_edition{context};
     for (auto& sel : context.selections())
     {
         const BufferCoord min = sel.min(), max = sel.max();
@@ -2153,31 +2380,42 @@ void ensure_forward(Context& context, NormalParams)
 
 void merge_consecutive(Context& context, NormalParams params)
 {
+    ScopedSelectionEdition selection_edition{context};
     ensure_forward(context, params);
     context.selections().merge_consecutive();
 }
 
 void merge_overlapping(Context& context, NormalParams params)
 {
+    ScopedSelectionEdition selection_edition{context};
     ensure_forward(context, params);
     context.selections().merge_overlapping();
 }
 
 void duplicate_selections(Context& context, NormalParams params)
 {
+    ScopedSelectionEdition selection_edition{context};
     SelectionList& sels = context.selections();
     Vector<Selection> new_sels;
     const int count = params.count ? params.count : 2;
+    BasicSelection last{BufferCoord{-1,-1}};
+    size_t index = 0;
+    size_t main_index = 0;
     for (const auto& sel : sels)
-        new_sels.insert(new_sels.end(), count, sel);
-    context.selections().set(std::move(new_sels), sels.main_index() * count);
+    {
+        new_sels.insert(new_sels.end(), sel != last ? count : 1, sel);
+        last = sel;
+        if (index++ == sels.main_index())
+            main_index = new_sels.size() - 1;
+    }
+    context.selections().set(std::move(new_sels), main_index);
 }
 
 void force_redraw(Context& context, NormalParams)
 {
     if (context.has_client())
     {
-        context.client().force_redraw();
+        context.client().force_redraw(true);
         context.client().redraw_ifn();
     }
 }
@@ -2279,8 +2517,8 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
     { {'!'}, {"insert command output", insert_output<PasteMode::Insert>} },
     { {alt('!')}, {"append command output", insert_output<PasteMode::Append>} },
 
-    { {Key::Space}, {"remove all selections except main", keep_selection} },
-    { {alt(Key::Space)}, {"remove main selection", remove_selection} },
+    { {','}, {"remove all selections except main", keep_selection} },
+    { {alt(',')}, {"remove main selection", remove_selection} },
     { {';'}, {"reduce selections to their cursor", clear_selections} },
     { {alt(';')}, {"swap selections cursor and anchor", flip_selections} },
     { {alt(':')}, {"ensure selection cursor is after anchor", ensure_forward} },
@@ -2307,31 +2545,32 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
     { {alt('h')}, {"select to line begin", repeated<select<SelectMode::Replace, select_to_line_begin<false>>>} },
     { {alt('H')}, {"extend to line begin", repeated<select<SelectMode::Extend, select_to_line_begin<false>>>} },
 
-    { {'x'}, {"select line", repeated<select<SelectMode::Replace, select_line>>} },
-    { {'X'}, {"extend line", repeated<select<SelectMode::Extend, select_line>>} },
-    { {alt('x')}, {"extend selections to whole lines", select<SelectMode::Replace, select_lines>} },
-    { {alt('X')}, {"crop selections to whole lines", select<SelectMode::Replace, trim_partial_lines>} },
+    { {'x'}, {"extend selections to whole lines", select<SelectMode::Replace, select_lines>} },
+    { {alt('x')}, {"crop selections to whole lines", select<SelectMode::Replace, trim_partial_lines>} },
 
     { {'m'}, {"select to matching character", select<SelectMode::Replace, select_matching<true>>} },
     { {alt('m')}, {"backward select to matching character", select<SelectMode::Replace, select_matching<false>>} },
     { {'M'}, {"extend to matching character", select<SelectMode::Extend, select_matching<true>>} },
     { {alt('M')}, {"backward extend to matching character", select<SelectMode::Extend, select_matching<false>>} },
 
-    { {'/'}, {"select next given regex match", search<SelectMode::Replace, RegexMode::Forward>} },
-    { {'?'}, {"extend with next given regex match", search<SelectMode::Extend, RegexMode::Forward>} },
-    { {alt('/')}, {"select previous given regex match", search<SelectMode::Replace, RegexMode::Backward>} },
-    { {alt('?')}, {"extend with previous given regex match", search<SelectMode::Extend, RegexMode::Backward>} },
-    { {'n'}, {"select next current search pattern match", search_next<SelectMode::Replace, RegexMode::Forward>} },
-    { {'N'}, {"extend with next current search pattern match", search_next<SelectMode::Append, RegexMode::Forward>} },
-    { {alt('n')}, {"select previous current search pattern match", search_next<SelectMode::Replace, RegexMode::Backward>} },
-    { {alt('N')}, {"extend with previous current search pattern match", search_next<SelectMode::Append, RegexMode::Backward>} },
+    { {'/'}, {"select next given regex match", [](Context& c, NormalParams p) { return search(c, p, SelectMode::Replace, RegexMode::Forward); } } },
+    { {'?'}, {"extend with next given regex match", [](Context& c, NormalParams p) { return search(c, p, SelectMode::Extend, RegexMode::Forward); } } },
+    { {alt('/')}, {"select previous given regex match", [](Context& c, NormalParams p) { return search(c, p, SelectMode::Replace, RegexMode::Backward); } } },
+    { {alt('?')}, {"extend with previous given regex match", [](Context& c, NormalParams p) { return search(c, p, SelectMode::Extend, RegexMode::Backward); } } },
+    { {'n'}, {"select next current search pattern match", [](Context& c, NormalParams p) { return search_next(c, p, SelectMode::Replace, RegexMode::Forward); } } },
+    { {'N'}, {"extend with next current search pattern match", [](Context& c, NormalParams p) { return search_next(c, p, SelectMode::Append, RegexMode::Forward); } } },
+    { {alt('n')}, {"select previous current search pattern match", [](Context& c, NormalParams p) { return search_next(c, p, SelectMode::Replace, RegexMode::Backward); } } },
+    { {alt('N')}, {"extend with previous current search pattern match", [](Context& c, NormalParams p) { return search_next(c, p, SelectMode::Append, RegexMode::Backward); } } },
     { {'*'}, {"set search pattern to main selection content", use_selection_as_search_pattern<true>} },
     { {alt('*')}, {"set search pattern to main selection content, do not detect words", use_selection_as_search_pattern<false>} },
 
     { {'u'}, {"undo", undo} },
     { {'U'}, {"redo", redo} },
-    { {alt('u')}, {"move backward in history", move_in_history<Direction::Backward>} },
-    { {alt('U')}, {"move forward in history", move_in_history<Direction::Forward>} },
+    { {ctrl('k')}, {"move backward in history", move_in_history<Direction::Backward>} },
+    { {ctrl('j')}, {"move forward in history", move_in_history<Direction::Forward>} },
+
+    { {alt('u')}, {"undo selection change", undo_selection_change<Backward>} },
+    { {alt('U')}, {"redo selection change", undo_selection_change<Forward>} },
 
     { {alt('i')}, {"select inner object", select_object<ObjectFlags::ToBegin | ObjectFlags::ToEnd | ObjectFlags::Inner>} },
     { {alt('a')}, {"select whole object", select_object<ObjectFlags::ToBegin | ObjectFlags::ToEnd>} },
@@ -2343,6 +2582,8 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
     { {alt(']')}, {"select to inner object end", select_object<ObjectFlags::ToEnd | ObjectFlags::Inner>} },
     { {alt('{')}, {"extend to inner object start", select_object<ObjectFlags::ToBegin | ObjectFlags::Inner, SelectMode::Extend>} },
     { {alt('}')}, {"extend to inner object end", select_object<ObjectFlags::ToEnd | ObjectFlags::Inner, SelectMode::Extend>} },
+    { {alt('I')}, {"select nested objects", select_object<ObjectFlags::Nested | ObjectFlags::Inner | ObjectFlags::ToBegin | ObjectFlags::ToEnd>} },
+    { {alt('A')}, {"select nested objects", select_object<ObjectFlags::Nested | ObjectFlags::ToBegin | ObjectFlags::ToEnd>} },
 
     { {alt('j')}, {"join lines", join_lines} },
     { {alt('J')}, {"join lines and select spaces", join_lines_select_spaces} },
@@ -2357,7 +2598,6 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
     { {alt('<')}, {"deindent, not including incomplete indent", deindent<false>} },
 
     { {ctrl('i')}, {"jump forward in jump list",jump<Forward>} },
-    { {Key::Tab}, {"jump forward in jump list",jump<Forward>} }, // legacy terminals encode <tab> / <c-i> the same way
     { {ctrl('o')}, {"jump backward in jump list", jump<Backward>} },
     { {ctrl('s')}, {"push current selections in jump list", push_selections} },
 
@@ -2368,8 +2608,6 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
 
     { {'q'}, {"replay recorded macro", replay_macro} },
     { {'Q'}, {"start or end macro recording", start_or_end_macro_recording} },
-
-    { {Key::Escape}, {"end macro recording", end_macro_recording} },
 
     { {'`'}, {"convert to lower case in selections", for_each_codepoint<to_lower>} },
     { {'~'}, {"convert to upper case in selections", for_each_codepoint<to_upper>} },
@@ -2383,10 +2621,10 @@ static constexpr HashMap<Key, NormalCmd, MemoryDomain::Undefined, KeymapBackend>
 
     { {'_'}, {"trim selections", trim_selections} },
 
-    { {'C'}, {"copy selection on next lines", copy_selections_on_next_lines<Forward>} },
-    { {alt('C')}, {"copy selection on previous lines", copy_selections_on_next_lines<Backward>} },
+    { {'C'}, {"duplicate selections on the lines that follow them.", copy_selections_on_next_lines<Forward>} },
+    { {alt('C')}, {"duplicate selections on the lines that precede them.", copy_selections_on_next_lines<Backward>} },
 
-    { {','}, {"user mappings", exec_user_mappings} },
+    { {Key::Space}, {"user mappings", exec_user_mappings} },
 
     { {Key::PageUp}, {  "scroll one page up", scroll<Backward>} },
     { {Key::PageDown}, {"scroll one page down", scroll<Forward>} },

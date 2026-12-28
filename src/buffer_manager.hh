@@ -3,8 +3,8 @@
 
 #include "buffer.hh"
 #include "vector.hh"
-
-#include <memory>
+#include "utils.hh"
+#include "unique_ptr.hh"
 
 namespace Kakoune
 {
@@ -12,12 +12,12 @@ namespace Kakoune
 class BufferManager : public Singleton<BufferManager>
 {
 public:
-    using BufferList = Vector<std::unique_ptr<Buffer>, MemoryDomain::BufferMeta>;
+    using BufferList = Vector<UniquePtr<Buffer>, MemoryDomain::BufferMeta>;
     using iterator = BufferList::const_iterator;
 
     ~BufferManager();
 
-    Buffer* create_buffer(String name, Buffer::Flags flags, BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FsStatus fs_status);
+    Buffer* create_buffer(String name, Buffer::Flags flags, BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol, FsStatus fs_status);
 
     void delete_buffer(Buffer& buffer);
 
@@ -28,7 +28,11 @@ public:
     Buffer* get_buffer_ifp(StringView name);
     Buffer& get_buffer(StringView name);
 
-    void arrange_buffers(ConstArrayView<String> first_ones);
+    Buffer* get_buffer_matching_ifp(const FunctionRef<bool (Buffer&)>& filter);
+    Buffer& get_buffer_matching(const FunctionRef<bool (Buffer&)>& filter);
+
+    void make_latest(Buffer& buffer);
+    void arrange_buffers(ConstArrayView<String> buffers, bool to_back);
 
     Buffer& get_first_buffer();
 

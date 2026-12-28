@@ -1,10 +1,10 @@
 #ifndef option_hh_INCLUDED
 #define option_hh_INCLUDED
 
-#include "enum.hh"
+#include "exception.hh"
 #include "meta.hh"
+#include "string.hh"
 #include "vector.hh"
-#include "constexpr_utils.hh"
 
 namespace Kakoune
 {
@@ -58,42 +58,20 @@ struct PrefixedList
     P prefix;
     Vector<T, MemoryDomain::Options> list;
 
-    friend bool operator==(const PrefixedList& lhs, const PrefixedList& rhs)
-    {
-        return lhs.prefix == rhs.prefix and lhs.list == rhs.list;
-    }
-
-    friend bool operator!=(const PrefixedList& lhs, const PrefixedList& rhs)
-    {
-        return not (lhs == rhs);
-    }
+    friend bool operator==(const PrefixedList& lhs, const PrefixedList& rhs) = default;
 };
 
 template<typename T>
 using TimestampedList = PrefixedList<size_t, T>;
 
-enum class DebugFlags
+
+class Option;
+
+class OptionWatcher
 {
-    None     = 0,
-    Hooks    = 1 << 0,
-    Shell    = 1 << 1,
-    Profile  = 1 << 2,
-    Keys     = 1 << 3,
-    Commands = 1 << 4,
+public:
+    virtual void on_option_changed(const Option& option) = 0;
 };
-
-constexpr bool with_bit_ops(Meta::Type<DebugFlags>) { return true; }
-
-constexpr auto enum_desc(Meta::Type<DebugFlags>)
-{
-    return make_array<EnumDesc<DebugFlags>>({
-        { DebugFlags::Hooks, "hooks" },
-        { DebugFlags::Shell, "shell" },
-        { DebugFlags::Profile, "profile" },
-        { DebugFlags::Keys, "keys" },
-        { DebugFlags::Commands, "commands" },
-    });
-}
 
 }
 

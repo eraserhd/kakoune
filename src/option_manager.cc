@@ -28,13 +28,22 @@ OptionManager::~OptionManager()
     kak_assert(m_watchers.empty());
 }
 
-void OptionManager::register_watcher(OptionManagerWatcher& watcher) const
+void OptionManager::reparent(OptionManager& parent)
+{
+    if (m_parent)
+        m_parent->unregister_watcher(*this);
+
+    m_parent = &parent;
+    parent.register_watcher(*this);
+}
+
+void OptionManager::register_watcher(OptionWatcher& watcher) const
 {
     kak_assert(not contains(m_watchers, &watcher));
     m_watchers.push_back(&watcher);
 }
 
-void OptionManager::unregister_watcher(OptionManagerWatcher& watcher) const
+void OptionManager::unregister_watcher(OptionWatcher& watcher) const
 {
     auto it = find(m_watchers.begin(), m_watchers.end(), &watcher);
     kak_assert(it != m_watchers.end());
@@ -55,7 +64,7 @@ Option& OptionManager::get_local_option(StringView name)
     else if (m_parent)
     {
         auto* clone = (*m_parent)[name].clone(*this);
-        return *m_options.insert({clone->name(), std::unique_ptr<Option>{clone}});
+        return *m_options.insert({clone->name(), UniquePtr<Option>{clone}});
     }
     else
         throw option_not_found(name);
@@ -111,7 +120,7 @@ void OptionManager::on_option_changed(const Option& option)
 CandidateList OptionsRegistry::complete_option_name(StringView prefix,
                                                     ByteCount cursor_pos) const
 {
-    using OptionPtr = std::unique_ptr<const OptionDesc>;
+    using OptionPtr = UniquePtr<const OptionDesc>;
     return complete(prefix, cursor_pos, m_descs |
                     filter([](const OptionPtr& desc)
                            { return not (desc->flags() & OptionFlags::Hidden); }) |

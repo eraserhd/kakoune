@@ -4,7 +4,9 @@
 #include "string_utils.hh"
 #include "unit_tests.hh"
 #include "utils.hh"
+#include "ranges.hh"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace Kakoune
@@ -20,7 +22,7 @@ String to_json(StringView str)
     for (auto it = str.begin(), end = str.end(); it != end; )
     {
         auto next = std::find_if(it, end, [](char c) {
-            return c == '\\' or c == '"' or (c >= 0 and c <= 0x1F);
+            return c == '\\' or c == '"' or (unsigned char) c <= 0x1F;
         });
 
         res += StringView{it, next};
@@ -28,8 +30,8 @@ String to_json(StringView str)
             break;
 
         char buf[7] = {'\\', *next, 0};
-        if (*next >= 0 and *next <= 0x1F)
-            sprintf(buf, "\\u%04x", *next);
+        if ((unsigned char) *next <= 0x1F)
+            format_to(buf, "\\u{:04}", hex(*next));
 
         res += buf;
         it = next+1;
@@ -186,6 +188,13 @@ UnitTest test_json_parser{[]()
         }
         kak_expect_throw(runtime_error, parse_json(big_nested_array));
     }
+}};
+
+UnitTest test_to_json{[]()
+{
+    kak_assert(to_json(true) == "true");
+    kak_assert(to_json(false) == "false");
+    kak_assert(to_json(HashMap<String, Vector<int>>{{"foo", {1,2,3}}, {"\033", {3, 4, 5}}}) == R"({"foo": [1, 2, 3],"\u001b": [3, 4, 5]})");
 }};
 
 }

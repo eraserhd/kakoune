@@ -2,16 +2,22 @@
 
 #include "alias_registry.hh"
 #include "assert.hh"
-#include "buffer_utils.hh"
 #include "context.hh"
+#include "debug.hh"
 #include "flags.hh"
 #include "file.hh"
+#include "hook_manager.hh"
+#include "local_scope.hh"
 #include "optional.hh"
+#include "option_manager.hh"
 #include "option_types.hh"
+#include "profile.hh"
 #include "ranges.hh"
+#include "ref_ptr.hh"
 #include "regex.hh"
 #include "register_manager.hh"
 #include "shell_manager.hh"
+#include "scope.hh"
 #include "utils.hh"
 #include "unit_tests.hh"
 
@@ -33,12 +39,22 @@ void CommandManager::register_command(String command_name,
                                       CommandHelper helper,
                                       CommandCompleter completer)
 {
-    m_commands[command_name] = { std::move(func),
+    m_commands[command_name] = RefPtr{new Command{
+                                 std::move(func),
                                  std::move(docstring),
                                  std::move(param_desc),
                                  flags,
                                  std::move(helper),
-                                 std::move(completer) };
+                                 std::move(completer) }};
+}
+
+void CommandManager::set_command_completer(StringView command_name, CommandCompleter completer)
+{
+    auto it = m_commands.find(command_name);
+    if (it == m_commands.end())
+        throw runtime_error(format("no such command '{}'", command_name));
+
+    it->value->completer = std::move(completer);
 }
 
 bool CommandManager::module_defined(StringView module_name) const
@@ -70,7 +86,7 @@ void CommandManager::load_module(StringView module_name, Context& context)
 
     {
         module->value.state = Module::State::Loading;
-        auto restore_state = on_scope_end([&] { module->value.state = Module::State::Registered; });
+        auto restore_state = OnScopeEnd([&] { module->value.state = Module::State::Registered; });
 
         Context empty_context{Context::EmptyContextFlag{}};
         execute(module->value.commands, empty_context);
@@ -79,6 +95,13 @@ void CommandManager::load_module(StringView module_name, Context& context)
     module->value.state = Module::State::Loaded;
 
     context.hooks().run_hook(Hook::ModuleLoaded, module_name, context);
+}
+
+HashSet<String> CommandManager::loaded_modules() const
+{
+    return m_modules | filter([](auto&& elem) { return elem.value.state == Module::State::Loaded; })
+                     | transform([](auto&& elem) { return elem.key; })
+                     | gather<HashSet<String>>();
 }
 
 struct parse_error : runtime_error
@@ -123,7 +146,7 @@ ParseResult parse_quoted(ParseState& state, Delimiter delimiter)
         if (c == delimiter)
         {
             auto next = state.pos;
-            if (read(next, end) != delimiter)
+            if (next == end or read(next, end) != delimiter)
             {
                 if (str.empty())
                     return {String{String::NoCopy{}, {beg, cur}}, true};
@@ -160,6 +183,13 @@ ParseResult parse_quoted_balanced(ParseState& state)
     return {String{String::NoCopy{}, {beg, pos - terminated}}, terminated};
 }
 
+bool is_ascii_horizontal_blank(char c)
+{
+    return c == '\t'      or
+           c == '\f'      or
+           c == ' ';
+}
+
 String parse_unquoted(ParseState& state)
 {
     const char* beg = state.pos;
@@ -170,7 +200,7 @@ String parse_unquoted(ParseState& state)
     while (state.pos != end)
     {
         const char c = *state.pos;
-        if (is_command_separator(c) or is_horizontal_blank(c))
+        if (is_command_separator(c) or is_ascii_horizontal_blank(c))
         {
             str += StringView{beg, state.pos};
             if (state.pos != beg and *(state.pos - 1) == '\\')
@@ -204,6 +234,8 @@ Token::Type token_type(StringView type_name, bool throw_on_invalid)
         return Token::Type::ArgExpand;
     else if (type_name == "file")
         return Token::Type::FileExpand;
+    else if (type_name == "exp")
+        return Token::Type::Expand;
     else if (throw_on_invalid)
         throw parse_error{format("unknown expand '{}'", type_name)};
     else
@@ -214,8 +246,8 @@ void skip_blanks_and_comments(ParseState& state)
 {
     while (state)
     {
-        const Codepoint c = *state.pos;
-        if (is_horizontal_blank(c))
+        const char c = *state.pos;
+        if (is_ascii_horizontal_blank(c))
             ++state.pos;
         else if (c == '\\' and state.pos + 1 != state.str.end() and
                  state.pos[1] == '\n')
@@ -329,7 +361,8 @@ void expand_token(Token&& token, const Context& context, const ShellContext& she
     case Token::Type::ShellExpand:
     {
         auto str = ShellManager::instance().eval(
-            content, context, {}, ShellManager::Flags::WaitForStdout,
+            content, context, StringView{},
+            ShellManager::Flags::WaitForStdout,
             shell_context).first;
 
         if (not str.empty() and str.back() == '\n')
@@ -358,7 +391,7 @@ void expand_token(Token&& token, const Context& context, const ShellContext& she
 
         auto val = ShellManager::instance().get_val(content, context);
         if constexpr (single)
-            return set_target(join(val, false, ' '));
+            return set_target(join(val, ' ', false));
         else
             return set_target(std::move(val));
     }
@@ -373,14 +406,14 @@ void expand_token(Token&& token, const Context& context, const ShellContext& she
                 return set_target(params);
         }
 
-        const int arg = str_to_int(content)-1;
-        if (arg < 0)
+        const int arg = str_to_int(content);
+        if (arg < 1)
             throw runtime_error("invalid argument index");
-        return set_target(arg < params.size() ? params[arg] : String{});
+        return set_target(arg <= params.size() ? params[arg-1] : String{});
     }
     case Token::Type::FileExpand:
         return set_target(read_file(content));
-    case Token::Type::RawEval:
+    case Token::Type::Expand:
         return set_target(expand(content, context, shell_context));
     case Token::Type::Raw:
     case Token::Type::RawQuoted:
@@ -409,7 +442,7 @@ Optional<Token> CommandParser::read_token(bool throw_on_unterminated)
         ParseResult quoted = parse_quoted(m_state, c);
         if (throw_on_unterminated and not quoted.terminated)
             throw parse_error{format("unterminated string {0}...{0}", c)};
-        return Token{c == '"' ? Token::Type::RawEval
+        return Token{c == '"' ? Token::Type::Expand
                               : Token::Type::RawQuoted,
                      start - line.begin(), std::move(quoted.content),
                      quoted.terminated};
@@ -497,7 +530,7 @@ void CommandManager::execute_single_command(CommandParameters params,
         throw runtime_error("maximum nested command depth hit");
 
     ++m_command_depth;
-    auto pop_depth = on_scope_end([this] { --m_command_depth; });
+    auto pop_depth = OnScopeEnd([this] { --m_command_depth; });
 
     auto command_it = m_commands.find(resolve_alias(context, params[0]));
     if (command_it == m_commands.end())
@@ -507,14 +540,12 @@ void CommandManager::execute_single_command(CommandParameters params,
     if (debug_flags & DebugFlags::Commands)
         write_to_debug_buffer(format("command {}", join(params, ' ')));
 
-    auto profile = on_scope_end([&, start = (debug_flags & DebugFlags::Profile) ? Clock::now() : Clock::time_point{}] {
-        if (not (debug_flags & DebugFlags::Profile))
-            return;
-        auto full = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
-        write_to_debug_buffer(format("command {} took {} us", params[0], full.count()));
-    });
+    ProfileScope profile{debug_flags, [&](std::chrono::microseconds duration) {
+        write_to_debug_buffer(format("command {} took {} us", params[0], duration.count()));
+    }};
 
-    command_it->value.func({{params.begin()+1, params.end()}, command_it->value.param_desc},
+    RefPtr<Command> command = command_it->value;
+    command->func({{params.begin()+1, params.end()}, command->param_desc},
                            context, shell_context);
 }
 
@@ -523,6 +554,7 @@ void CommandManager::execute(StringView command_line,
 {
     CommandParser parser(command_line);
 
+    LocalScope local_scope(context);
     ByteCount command_pos{};
     Vector<String> params;
     while (true)
@@ -587,20 +619,20 @@ Optional<CommandInfo> CommandManager::command_info(const Context& context, Strin
 
     CommandInfo res;
     res.name = cmd->key;
-    if (not cmd->value.docstring.empty())
-        res.info += cmd->value.docstring + "\n";
+    if (not cmd->value->docstring.empty())
+        res.info += cmd->value->docstring + "\n";
 
-    if (cmd->value.helper)
+    if (cmd->value->helper)
     {
         Vector<String> params;
         for (auto it = tokens.begin() + 1; it != tokens.end(); ++it)
         {
             if (it->type == Token::Type::Raw or
                 it->type == Token::Type::RawQuoted or
-                it->type == Token::Type::RawEval)
+                it->type == Token::Type::Expand)
                 params.push_back(it->content);
         }
-        String helpstr = cmd->value.helper(context, params);
+        String helpstr = cmd->value->helper(context, params);
         if (not helpstr.empty())
             res.info += format("{}\n", helpstr);
     }
@@ -611,7 +643,7 @@ Optional<CommandInfo> CommandManager::command_info(const Context& context, Strin
     if (not aliases.empty())
         res.info += format("Aliases:{}\n", aliases);
 
-    auto& switches = cmd->value.param_desc.switches;
+    auto& switches = cmd->value->param_desc.switches;
     if (not switches.empty())
         res.info += format("Switches:\n{}", indent(generate_switches_doc(switches)));
 
@@ -621,7 +653,7 @@ Optional<CommandInfo> CommandManager::command_info(const Context& context, Strin
 Completions CommandManager::complete_command_name(const Context& context, StringView query) const
 {
     auto commands = m_commands
-            | filter([](const CommandMap::Item& cmd) { return not (cmd.value.flags & CommandFlags::Hidden); })
+            | filter([](const CommandMap::Item& cmd) { return not (cmd.value->flags & CommandFlags::Hidden); })
             | transform(&CommandMap::Item::key);
 
     auto aliases = context.aliases().flatten_aliases()
@@ -639,13 +671,101 @@ Completions CommandManager::complete_module_name(StringView query) const
                                                                | transform(&ModuleMap::Item::key))};
 }
 
-Completions CommandManager::complete(const Context& context,
-                                     CompletionFlags flags,
-                                     StringView command_line,
-                                     ByteCount cursor_pos)
+static Completions complete_expansion(const Context& context,
+                                      Token token, ByteCount start,
+                                      ByteCount cursor_pos, ByteCount pos_in_token)
 {
-    CommandParser parser{command_line};
-    const char* cursor = command_line.begin() + (int)cursor_pos;
+    switch (token.type) {
+    case Token::Type::RegisterExpand:
+        return { start, cursor_pos,
+                 RegisterManager::instance().complete_register_name(
+                     token.content, pos_in_token) };
+
+    case Token::Type::OptionExpand:
+        return { start, cursor_pos,
+                 GlobalScope::instance().option_registry().complete_option_name(
+                     token.content, pos_in_token) };
+
+    case Token::Type::ShellExpand:
+        return offset_pos(shell_complete(context, token.content,
+                                         pos_in_token), start);
+
+    case Token::Type::ValExpand:
+        return { start, cursor_pos,
+                 ShellManager::instance().complete_env_var(
+                     token.content, pos_in_token) };
+
+    case Token::Type::FileExpand:
+    {
+        const auto& ignored_files = context.options()["ignored_files"].get<Regex>();
+        return { start, cursor_pos, complete_filename(
+                 token.content, ignored_files, pos_in_token, FilenameFlags::Expand) };
+    }
+
+    default:
+        kak_assert(false);
+        throw runtime_error("unknown expansion");
+    }
+}
+
+static Completions complete_expand(const Context& context,
+                                        StringView prefix, ByteCount start,
+                                        ByteCount cursor_pos, ByteCount pos_in_token)
+{
+    ParseState state{prefix, prefix.begin()};
+    while (state)
+    {
+        if (*state.pos++ == '%')
+        {
+            if (state and *state.pos == '%')
+                ++state.pos;
+            else
+            {
+                auto token = parse_percent_token(state, false);
+                if (token.terminated)
+                    continue;
+                if (token.type == Token::Type::Raw or token.type == Token::Type::RawQuoted)
+                    return {};
+                return complete_expansion(context, token,
+                                          start + token.pos, cursor_pos,
+                                          pos_in_token - token.pos);
+            }
+        }
+    }
+    return {};
+}
+
+
+static Completions requote(Completions completions, Token::Type token_type)
+{
+    if (completions.flags & Completions::Flags::Quoted)
+        return completions;
+
+    if (token_type == Token::Type::Raw)
+    {
+        const bool at_token_start = completions.start == 0;
+        for (auto& candidate : completions.candidates)
+        {
+            const StringView to_escape = ";\n \t";
+            if ((at_token_start and candidate.substr(0_byte, 1_byte) == "%") or
+                any_of(candidate, [&](auto c) { return contains(to_escape, c); }))
+                candidate = at_token_start ? quote(candidate) : escape(candidate, to_escape, '\\');
+        }
+    }
+    else if (token_type == Token::Type::RawQuoted)
+        completions.flags |= Completions::Flags::Quoted;
+    else
+        kak_assert(false);
+
+    return completions;
+}
+
+Completions CommandManager::Completer::operator()(
+    const Context& context, StringView command_line, ByteCount cursor_pos)
+{
+    auto prefix = command_line.substr(0_byte, cursor_pos);
+    CommandParser parser{prefix};
+    const char* cursor = prefix.begin() + cursor_pos;
     Vector<Token> tokens;
 
     bool is_last_token = true;
@@ -666,35 +786,12 @@ Completions CommandManager::complete(const Context& context,
     }
 
     if (is_last_token)
-        tokens.push_back({Token::Type::Raw, command_line.length(), {}});
+        tokens.push_back({Token::Type::Raw, prefix.length(), {}});
     kak_assert(not tokens.empty());
     const auto& token = tokens.back();
 
     if (token.terminated) // do not complete past explicit token close
         return Completions{};
-
-    auto requote = [](Completions completions, Token::Type token_type) {
-        if (completions.flags & Completions::Flags::Quoted)
-            return completions;
-
-        if (token_type == Token::Type::Raw)
-        {
-            const bool at_token_start = completions.start == 0;
-            for (auto& candidate : completions.candidates)
-            {
-                const StringView to_escape = ";\n \t";
-                if ((at_token_start and candidate.substr(0_byte, 1_byte) == "%") or
-                    any_of(candidate, [&](auto c) { return contains(to_escape, c); }))
-                    candidate = at_token_start ? quote(candidate) : escape(candidate, to_escape, '\\');
-            }
-        }
-        else if (token_type == Token::Type::RawQuoted)
-            completions.flags |= Completions::Flags::Quoted;
-        else
-            kak_assert(false);
-
-        return completions;
-    };
 
     const ByteCount start = token.pos;
     const ByteCount pos_in_token = cursor_pos - start;
@@ -703,118 +800,121 @@ Completions CommandManager::complete(const Context& context,
     if (tokens.size() == 1 and (token.type == Token::Type::Raw or
                                 token.type == Token::Type::RawQuoted))
     {
-        StringView query = command_line.substr(start, pos_in_token);
-        return offset_pos(requote(complete_command_name(context, query), token.type), start);
+        return offset_pos(requote(CommandManager::instance().complete_command_name(context, prefix), token.type), start);
     }
+
+    auto& commands = CommandManager::instance().m_commands;
 
     switch (token.type)
     {
     case Token::Type::RegisterExpand:
-        return {start , cursor_pos,
-                RegisterManager::instance().complete_register_name(
-                    token.content, pos_in_token) };
-
     case Token::Type::OptionExpand:
-        return {start , cursor_pos,
-                GlobalScope::instance().option_registry().complete_option_name(
-                    token.content, pos_in_token) };
-
     case Token::Type::ShellExpand:
-        return offset_pos(shell_complete(context, flags, token.content,
-                                         pos_in_token), start);
-
     case Token::Type::ValExpand:
-        return {start , cursor_pos,
-                ShellManager::instance().complete_env_var(
-                    token.content, pos_in_token) };
-
     case Token::Type::FileExpand:
-    {
-        const auto& ignored_files = context.options()["ignored_files"].get<Regex>();
-        return {start , cursor_pos, complete_filename(
-                token.content, ignored_files, pos_in_token, FilenameFlags::Expand) };
-    }
+        return complete_expansion(context, token, start, cursor_pos, pos_in_token);
 
     case Token::Type::Raw:
     case Token::Type::RawQuoted:
     {
         StringView command_name = tokens.front().content;
+        auto command_it = commands.find(resolve_alias(context, command_name));
+        if (command_it == commands.end())
+            return Completions{};
+
+        auto& command = *command_it->value;
         if (command_name != m_last_complete_command)
         {
             m_last_complete_command = command_name.str();
-            flags |= CompletionFlags::Start;
+            m_command_completer = command.completer;
         }
 
-        auto command_it = m_commands.find(resolve_alias(context, command_name));
-        if (command_it == m_commands.end())
-            return Completions{};
+        auto raw_params = tokens | skip(1) | transform(&Token::content) | gather<Vector<String>>();
+        ParametersParser parser{raw_params, command.param_desc, true};
 
-        auto& command = command_it->value;
-
-        if (token.content.substr(0_byte, 1_byte) == "-")
+        switch (parser.state())
         {
-            auto switches = Kakoune::complete(token.content.substr(1_byte), pos_in_token,
-                                              command.param_desc.switches |
-                                              transform(&SwitchMap::Item::key));
-            if (not switches.empty())
-                return Completions{start+1, cursor_pos, std::move(switches)};
+            case ParametersParser::State::Switch:
+            {
+                auto switches = Kakoune::complete(token.content.substr(1_byte), pos_in_token,
+                                                  concatenated(command.param_desc.switches
+                                                                   | transform(&SwitchMap::Item::key)
+                                                                   | filter([&](const auto& key) {
+                                                                       return not parser.get_switch(key);
+                                                                   }),
+                                                               ConstArrayView<String>{"-"}));
+                return switches.empty()
+                        ? Completions{}
+                        : Completions{start+1, cursor_pos, std::move(switches), Completions::Flags::Menu};
+            }
+            case ParametersParser::State::SwitchArgument:
+            {
+                const auto& switch_desc = command.param_desc.switches.get(raw_params.at(raw_params.size() - 2).substr(1_byte));
+                if (not *switch_desc.arg_completer)
+                    return Completions{};
+                return offset_pos(requote((*switch_desc.arg_completer)(context, raw_params.back(), pos_in_token), token.type), start);
+            }
+            case ParametersParser::State::Positional:
+                break;
         }
-        if (not command.completer)
+
+        if (not m_command_completer)
             return Completions{};
 
-        auto params = tokens | skip(1) | transform(&Token::content) | gather<Vector>();
+        Vector<String> params{parser.begin(), parser.end()};
         auto index = params.size() - 1;
 
-        return offset_pos(requote(command.completer(context, flags, params, index, pos_in_token), token.type), start);
+        return offset_pos(requote(m_command_completer(context, params, index, pos_in_token), token.type), start);
     }
-    case Token::Type::RawEval:
+    case Token::Type::Expand:
+        return complete_expand(context, token.content, start, cursor_pos, pos_in_token);
     default:
         break;
     }
     return Completions{};
 }
 
-Completions CommandManager::complete(const Context& context,
-                                     CompletionFlags flags,
-                                     CommandParameters params,
-                                     size_t token_to_complete,
-                                     ByteCount pos_in_token)
+Completions CommandManager::NestedCompleter::operator()(
+    const Context& context, CommandParameters params,
+    size_t token_to_complete, ByteCount pos_in_token)
 {
     StringView prefix = params[token_to_complete].substr(0, pos_in_token);
-
     if (token_to_complete == 0)
-        return complete_command_name(context, prefix);
-    else
-    {
-        StringView command_name = params[0];
-        if (command_name != m_last_complete_command)
-        {
-            m_last_complete_command = command_name.str();
-            flags |= CompletionFlags::Start;
-        }
+        return CommandManager::instance().complete_command_name(context, prefix);
 
-        auto command_it = m_commands.find(resolve_alias(context, command_name));
-        if (command_it != m_commands.end() and command_it->value.completer)
-            return command_it->value.completer(
-                context, flags, params.subrange(1),
-                token_to_complete-1, pos_in_token);
+    StringView command_name = params[0];
+    auto& commands = CommandManager::instance().m_commands;
+    if (command_name != m_last_complete_command)
+    {
+        m_last_complete_command = command_name.str();
+        auto it = commands.find(resolve_alias(context, command_name));
+        if (it != commands.end())
+            m_command_completer = it->value->completer;
     }
-    return Completions{};
+
+    return m_command_completer
+        ? m_command_completer(context, params.subrange(1), token_to_complete-1, pos_in_token)
+        : Completions{};
 }
 
 UnitTest test_command_parsing{[]
 {
     auto check_quoted = [](StringView str, bool terminated, StringView content)
     {
-        ParseState state{str, str.begin()};
-        const Codepoint delimiter = *state.pos++;
-        auto quoted = parse_quoted(state, delimiter);
-        kak_assert(quoted.terminated == terminated);
-        kak_assert(quoted.content == content);
+        auto check_quoted_impl = [&](auto type_hint) {
+            ParseState state{str, str.begin()};
+            const decltype(type_hint) delimiter = *state.pos++;
+            auto quoted = parse_quoted(state, delimiter);
+            kak_assert(quoted.terminated == terminated);
+            kak_assert(quoted.content == content);
+        };
+        check_quoted_impl(Codepoint{});
+        check_quoted_impl(char{});
     };
     check_quoted("'abc'", true, "abc");
     check_quoted("'abc''def", false, "abc'def");
     check_quoted("'abc''def'''", true, "abc'def'");
+    check_quoted(StringView("'abc''def'", 5), true, "abc");
 
     auto check_balanced = [](StringView str, bool terminated, StringView content)
     {

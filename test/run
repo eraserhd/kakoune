@@ -13,48 +13,56 @@ main() {
         try %{
             exec -save-regs / %{%s%\(\K[^)]+\)<ret>a<backspace><esc>i<backspace><backspace><c-u><esc><a-;>}
         } catch %{ exec gg }
-        try %{ source rc }
-        hook global RuntimeError .+ %{
-            echo -debug -- error: %val{hook_param}
-            eval -buffer *debug* write -force debug
-            quit!
+        try %{
+            eval -no-hooks -draft %{ edit -existing rc; delete-buffer }
+            try %{ source rc } catch %{ echo -to-file stderr -end-of-line %val{error}; kill! 1 }
         }
-        try %{ exec -with-maps -with-hooks "%sh{cat cmd}" }
+        try %{ eval -no-hooks -draft %{ edit cmd; exec \%H"zy; delete-buffer } }
+        hook global RuntimeError "\d+:\d+: (.+)" %{ echo -to-file stderr -end-of-line %val{hook_param_capture_1}; kill! 1 }
+        exec -with-maps -with-hooks %reg{z}
         exec -with-hooks <c-l>
       '
 
-  root=$PWD
+  root="$PWD"
+  testdir="$(dirname $0)"
+  kak="$(realpath $testdir)/../src/kak"
   tmpdir="${TMPDIR:-/tmp}"
   work=$(mktemp -d $tmpdir/kak-tests.XXXXXXXX)
-  trap "rm -R $work" EXIT
+  session="kak-tests"
+  if [ -n "$XDG_RUNTIME_DIR" ]; then
+    session_path="${XDG_RUNTIME_DIR}/kakoune/$session"
+  else
+    session_path="${TMPDIR:-/tmp}/kakoune/${USER}/$session"
+  fi
+  trap "rm -Rf $work" EXIT
 
   number_tests=0
   number_failures=0
-  for dir in $(find "${@:-.}" -type d | sort); do
+  for dir in $(find "${@:-$testdir}" -type d | sed 's|^\./||' | sort); do
     cd $root/$dir;
-    mkdir -p $work/$dir
-    for file in in cmd rc enabled; do
-      [ -f $file ] && cp $file $work/$dir/
-    done
-    cd $work/$dir;
-    indent="$(echo "$dir/" | sed -e 's|[^/]*//*|  |g')"
-    name=${PWD##*/}
     if [ ! -f cmd ]; then
-      echo "$indent$name"
+      echo "$dir"
       continue
-    elif [ -x enabled ] && ! ./enabled; then
-      printf "${yellow}$indent%s (disabled)${none}\n" "$name"
+    elif [ -x enabled ] && ! ./enabled >/dev/null 2>&1; then
+      printf "${yellow}$dir (disabled)${none}\n"
       continue
     fi
 
-    env_vars=$(cd "${root}/${dir}" && ls -1 kak_* 2>/dev/null)
+    env_vars=$(ls -1 kak_* 2>/dev/null)
+    number_tests=$(($number_tests + 1))
+    mkdir -p $work/$dir
+    cp in cmd rc env $work/$dir/ 2>/dev/null
+    cd $work/$dir;
 
     mkfifo ui-in ui-out
-    number_tests=$(($number_tests + 1))
     touch in; cp in out
-    session="kak-tests"
-    rm -f "$(session_path $session)"
-    $DEBUGGER $root/../src/kak out -n -s "$session" -ui json -e "$kak_commands" >ui-out <ui-in &
+    rm -f "$session_path"
+    (
+      if [ -f env ]; then
+        . ./env
+      fi
+      exec $DEBUGGER $kak out -n -s "$session" -ui json -e "$kak_commands" >ui-out <ui-in
+    ) &
     kakpid=$!
 
     failed=0
@@ -67,7 +75,7 @@ main() {
       ui_out '{ "jsonrpc": "2.0", "method": "set_ui_options", "params": [{}] }'
     fi
 
-    finished_commands |$root/../src/kak -p "$session" 2>/dev/null
+    finished_commands |$kak -p "$session" 2>/dev/null
     cat <&4 >/dev/null
 
     wait $kakpid
@@ -75,18 +83,16 @@ main() {
 
     exec 3>&- 4<&-
 
-    if [ ! -e error ]; then # failure not expected
+    if [ ! -e $root/$dir/error ]; then # failure not expected
       if [ $retval -ne 0 ]; then
-        printf "${red}$indent%s${none}\n" "$name"
-        echo "$indent  Kakoune returned error $retval"
+        printf "${red}%s${none}\n" "$dir"
+        echo "  Kakoune returned error $retval"
+        [ -f stderr ] && printf "  ${yellow}%s${none}\n" "$(cat stderr)"
         failed=1
       else
         for file in out $env_vars; do
           if [ -f $root/$dir/$file ] && ! cmp -s $root/$dir/$file $file; then
-            if [ $failed -eq 0 ]; then
-              printf "${red}$indent%s${none}\n" "$name"
-              failed=1
-            fi
+            fail_ifn
             show_diff $root/$dir/$file $file
           fi
         done
@@ -98,20 +104,20 @@ main() {
     else # failure expected
       if [ -f stderr ]; then
         sed -i -e 's/^[0-9]*:[0-9]*: //g' stderr
-        if [ -s error ] && ! cmp -s error stderr; then
-          printf "${yellow}$indent%s${none}\n" "$name"
-          show_diff error stderr
+        if [ -s $root/$dir/error ] && ! cmp -s $root/$dir/error stderr; then
+          printf "${yellow}%s${none}\n" "$dir"
+          show_diff $root/$dir/error stderr
           failed=1
         fi
       elif [ $retval -eq 0 ]; then
-        printf "${red}$indent%s${none}\n" "$name"
-        echo "$indent  Expected failure, but Kakoune returned 0"
+        printf "${red}%s${none}\n" "$dir"
+        echo "  Expected failure, but Kakoune returned 0"
         failed=1
       fi
     fi
 
     if [ $failed -eq 0 ]; then
-      printf "${green}$indent%s${none}\n" "$name"
+      printf "${green}%s${none}\n" "$dir"
     else
       number_failures=$(($number_failures + 1))
     fi
@@ -128,11 +134,23 @@ main() {
 
 # Utility ├─────────────────────────────────────────────────────────────────────
 
-session_path() {
-  if [ -n "$XDG_RUNTIME_DIR" ]; then
-    printf %s "${XDG_RUNTIME_DIR}/kakoune/$1"
-  else
-    printf %s "${TMPDIR:-/tmp}/kakoune/${USER}/$1"
+fail_ifn() {
+  if [ $failed -eq 0 ]; then
+    printf "${red}%s${none}\n" "$dir"
+    failed=1
+  fi
+}
+
+assert_eq() {
+  if [ ! "$1" = "$2" ]; then
+    fail_ifn
+    if command -v git > /dev/null; then
+        echo "$1" > expected
+        echo "$2" > actual
+        git --no-pager diff --color-words --no-index expected actual
+    else
+        printf "  ${red}- %s\n  ${green}+ %s${none}\n" "$1" "$2"
+    fi
   fi
 }
 
@@ -152,12 +170,14 @@ show_diff() {
 finished_commands() {
   printf %s 'eval -client client0 %{
                eval -buffer *debug* write -force debug
-               nop %sh{
             '
   for env_var in $env_vars; do
-    printf 'printf %%s\\\\n "$%s" >%s\n' "$env_var" "$env_var"
+      case $env_var in
+          kak_quoted_*) printf 'echo -to-file %s -end-of-line -quoting shell -- %s\n' "$env_var" "%val{${env_var##kak_quoted_}}" ;;
+          kak_*) printf 'echo -to-file %s -end-of-line -- %s\n' "$env_var" "%val{${env_var##kak_}}" ;;
+      esac
   done
-  printf %s '  }
+  printf %s '
                write -force out
                quit!
              }
@@ -171,29 +191,42 @@ ui_in() {
 }
 
 ui_out() {
-  while [ $# -ne 0 ]; do
-    case "$1" in
-    -ignore)
-      shift
-      skip_count="$1"
-      while [ $skip_count -gt 0 ]; do
-        read -r event <&4
-        skip_count=$(( skip_count - 1 ))
-      done
-      ;;
-    *)
-      read -r event <&4
-      if [ ! "$1" = "$event" ]; then
-        if [ $failed -eq 0 ]; then
-          printf "${red}$indent%s${none}\n" "$name"
-        fi
-        printf "${indent}  ${red}- %s\n${indent}  ${green}+ %s${none}\n" "$1" "$event"
-        failed=1
-      fi
-      ;;
-    esac
+  arg=$1
+  shift
+  case "$arg" in
+  -ignore)
+    skip_count=$1
     shift
-  done
+    while [ $skip_count -gt 0 ]; do
+      read -r event <&4
+      skip_count=$(( skip_count - 1 ))
+    done
+    ;;
+  -until)
+    expected=$1
+    shift
+    while read -r event <&4; do
+      [ "$event" = "$expected" ] && break
+    done
+    ;;
+  -until-grep)
+    pattern=$1
+    shift
+    while read -r event <&4; do
+      if printf %s "$event" | grep "$pattern" >/dev/null; then
+        if [ $# -ne 0 ]; then
+            assert_eq "$1" "$event"
+            shift
+        fi
+        break
+      fi
+    done
+    ;;
+  *)
+    read -r event <&4
+    assert_eq "$arg" "$event"
+    ;;
+  esac
 }
 
 main "$@"

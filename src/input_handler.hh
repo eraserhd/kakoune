@@ -2,27 +2,21 @@
 #define input_handler_hh_INCLUDED
 
 #include "completion.hh"
-#include "constexpr_utils.hh"
+#include "array.hh"
 #include "context.hh"
+#include "env_vars.hh"
+#include "enum.hh"
 #include "face.hh"
 #include "normal.hh"
+#include "optional.hh"
 #include "keys.hh"
 #include "string.hh"
 #include "utils.hh"
 #include "safe_ptr.hh"
 #include "display_buffer.hh"
-#include "event_manager.hh"
 
 namespace Kakoune
 {
-
-enum class MenuEvent
-{
-    Select,
-    Abort,
-    Validate
-};
-using MenuCallback = std::function<void (int, MenuEvent, Context&)>;
 
 enum class PromptEvent
 {
@@ -30,25 +24,27 @@ enum class PromptEvent
     Abort,
     Validate
 };
-using PromptCallback = std::function<void (StringView, PromptEvent, Context&)>;
+using PromptCallback = MoveOnlyFunction<void (StringView, PromptEvent, Context&)>;
+
 enum class PromptFlags
 {
     None = 0,
     Password = 1 << 0,
     DropHistoryEntriesWithBlankPrefix = 1 << 1,
     Search = 1 << 2,
+    Command = 1 << 3,
 };
 constexpr bool with_bit_ops(Meta::Type<PromptFlags>) { return true; }
 
-
-using KeyCallback = std::function<void (Key, Context&)>;
+using KeyCallback = Function<void (Key, Context&)>;
 
 class InputMode;
 enum class KeymapMode : char;
 enum class CursorMode;
 
-using PromptCompleter = std::function<Completions (const Context&, CompletionFlags,
-                                                   StringView, ByteCount)>;
+class Timer;
+
+using PromptCompleter = Function<Completions (const Context&, StringView, ByteCount)>;
 enum class InsertMode : unsigned
 {
     Insert,
@@ -58,6 +54,12 @@ enum class InsertMode : unsigned
     AppendAtLineEnd,
     OpenLineBelow,
     OpenLineAbove
+};
+
+struct ModeInfo
+{
+    DisplayLine display_line;
+    Optional<NormalParams> normal_params;
 };
 
 class InputHandler : public SafeCountable
@@ -72,6 +74,8 @@ public:
     void insert(InsertMode mode, int count);
     // repeat last insert mode key sequence
     void repeat_last_insert();
+    // insert a string without affecting the mode stack
+    void paste(StringView content);
 
     // enter prompt mode, callback is called on each change,
     // abort or validation with corresponding PromptEvent value
@@ -81,20 +85,17 @@ public:
                 Face prompt_face, PromptFlags flags, char history_register,
                 PromptCompleter completer, PromptCallback callback);
     void set_prompt_face(Face prompt_face);
-
-    // enter menu mode, callback is called on each selection change,
-    // abort or validation with corresponding MenuEvent value
-    // returns to normal mode after validation if callback does
-    // not change the mode itself
-    void menu(Vector<DisplayLine> choices, MenuCallback callback);
+    bool history_enabled() const;
 
     // execute callback on next keypress and returns to normal mode
     // if callback does not change the mode itself
     void on_next_key(StringView mode_name, KeymapMode mode, KeyCallback callback,
-                     Timer::Callback idle_callback = Timer::Callback{});
+                     Function<void (Timer& timer)> idle_callback = {});
 
     // process the given key
-    void handle_key(Key key);
+    void handle_key(Key key, bool synthesized = true);
+
+    void refresh_ifn();
 
     void start_recording(char reg);
     bool is_recording() const;
@@ -106,9 +107,7 @@ public:
     Context& context() { return m_context; }
     const Context& context() const { return m_context; }
 
-    DisplayLine mode_line() const;
-
-    std::pair<CursorMode, DisplayCoord> get_cursor_info() const;
+    ModeInfo mode_info() const;
 
     // Force an input handler into normal mode temporarily
     struct ScopedForceNormal
@@ -132,19 +131,23 @@ private:
     void push_mode(InputMode* new_mode);
     void pop_mode(InputMode* current_mode);
 
+    void record_key(Key key);
+    void drop_last_recorded_key();
+
     struct Insertion{
         NestedBool recording;
+        bool repeating;
         InsertMode mode;
         Vector<Key> keys;
         bool disable_hooks;
         int count;
-    } m_last_insert = { {}, InsertMode::Insert, {}, false, 1 };
+    } m_last_insert = { {}, false, InsertMode::Insert, {}, false, 1 };
 
-    char   m_recording_reg = 0;
-    String m_recorded_keys;
-    int    m_recording_level = -1;
+    int m_handle_key_level = 0;
 
-    int    m_handle_key_level = 0;
+    char        m_recording_reg = 0;
+    Vector<Key> m_recorded_keys;
+    int         m_recording_level = -1;
 };
 
 enum class AutoInfo
@@ -196,12 +199,18 @@ void on_next_key_with_autoinfo(const Context& context, StringView mode_name,
             bool hide = should_show_info(AutoInfo::OnKey, context);
             hide_auto_info_ifn(context, hide);
             cmd(key, context);
-    }, [&context, title=std::move(title), info=std::move(info)](Timer&) {
+        }, [&context, title=std::move(title), info=std::move(info)](Timer&) {
            show_auto_info_ifn(title, info, AutoInfo::OnKey, context);
-    });
+        });
 }
 
-void scroll_window(Context& context, LineCount offset, bool mouse_dragging = false);
+enum class OnHiddenCursor {
+    PreserveSelections,
+    MoveCursor,
+    MoveCursorAndAnchor,
+};
+
+void scroll_window(Context& context, LineCount offset, OnHiddenCursor on_hidden_cursor);
 
 }
 

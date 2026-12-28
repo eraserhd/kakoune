@@ -3,8 +3,7 @@
 
 #include "array_view.hh"
 #include "hash_map.hh"
-
-#include <functional>
+#include "function.hh"
 
 namespace Kakoune
 {
@@ -34,15 +33,18 @@ enum class InfoStyle
     Modal
 };
 
-enum class EventMode;
-
-enum class CursorMode
+enum class StatusStyle
 {
-    Prompt,
-    Buffer,
+    Status,
+    Command,
+    Search,
+    Prompt
 };
 
-using OnKeyCallback = std::function<void(Key key)>;
+enum class EventMode;
+
+using OnKeyCallback = Function<void(Key key)>;
+using OnPasteCallback = Function<void(StringView content)>;
 
 class UserInterface
 {
@@ -64,20 +66,24 @@ public:
     virtual void info_hide() = 0;
 
     virtual void draw(const DisplayBuffer& display_buffer,
+                      DisplayCoord cursor_pos,
                       const Face& default_face,
-                      const Face& padding_face) = 0;
+                      const Face& padding_face,
+                      ColumnCount widget_columns) = 0;
 
-    virtual void draw_status(const DisplayLine& status_line,
+    virtual void draw_status(const DisplayLine& prompt,
+                             const DisplayLine& content,
+                             const ColumnCount cursor_pos,
                              const DisplayLine& mode_line,
-                             const Face& default_face) = 0;
+                             const Face& default_face,
+                             StatusStyle style) = 0;
 
     virtual DisplayCoord dimensions() = 0;
-
-    virtual void set_cursor(CursorMode mode, DisplayCoord coord) = 0;
 
     virtual void refresh(bool force) = 0;
 
     virtual void set_on_key(OnKeyCallback callback) = 0;
+    virtual void set_on_paste(OnPasteCallback callback) = 0;
 
     using Options = HashMap<String, String, MemoryDomain::Options>;
     virtual void set_ui_options(const Options& options) = 0;

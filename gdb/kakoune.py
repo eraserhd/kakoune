@@ -1,6 +1,5 @@
 import gdb.printing
 
-
 class ArrayIterator:
     def __init__(self, data, count):
         self.data = data
@@ -72,11 +71,7 @@ class BufferIterator:
     def to_string(self):
         line = self.val['m_coord']['line']
         column = self.val['m_coord']['column']
-        if self.val['m_buffer']['m_ptr'] != 0:
-            buf = self.val['m_buffer']['m_ptr'].dereference()['m_name']
-            return "buffer<%s>@(%s, %s)" % (buf, line, column)
-        else:
-            return "buffer<none>@(%s, %s)" % (line, column)
+        return "BufferIterator(%s, %s)" % (line, column)
 
 
 class String:
@@ -86,13 +81,16 @@ class String:
         self.val = val
 
     def to_string(self):
-        data = self.val["m_data"]
-        if (data["u"]["s"]["size"] & 1) != 1:
-            ptr = data["u"]["l"]["ptr"]
-            len = data["u"]["l"]["size"]
+        data_u = self.val["m_data"]["u"]
+        long = data_u["l"]
+        short = data_u["s"]
+        if (long["mode"] & long["active_mask"]) != 0:
+            ptr = long["ptr"]
+            len = long["size"]
         else:
-            ptr = data["u"]["s"]["string"]
-            len = data["u"]["s"]["size"] >> 1
+            ptr = short["string"]
+            short_capacity = short
+            len = short["capacity"] - short["remaining_size"]
         return "\"%s\"" % (ptr.string("utf-8", "ignore", len))
 
 
@@ -226,3 +224,7 @@ def build_pretty_printer():
     pp.add_printer('Color', '^Kakoune::Color$', Color)
     pp.add_printer('Regex', '^Kakoune::Regex$', Regex)
     return pp
+
+if __name__ == "__main__":
+    print("Adding kakoune pretty printers")
+    gdb.printing.register_pretty_printer(gdb.current_objfile(), build_pretty_printer())

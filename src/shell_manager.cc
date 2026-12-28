@@ -1,6 +1,6 @@
 #include "shell_manager.hh"
 
-#include "buffer_utils.hh"
+#include "debug.hh"
 #include "client.hh"
 #include "clock.hh"
 #include "context.hh"
@@ -8,12 +8,13 @@
 #include "display_buffer.hh"
 #include "event_manager.hh"
 #include "face_registry.hh"
+#include "option_manager.hh"
 #include "file.hh"
 #include "flags.hh"
-#include "option.hh"
 #include "option_types.hh"
 #include "regex.hh"
 
+#include <chrono>
 #include <cstring>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -22,7 +23,7 @@
 #include <cstdlib>
 #include <errno.h>
 
-#if defined(__CYGWIN__)
+#if defined(__CYGWIN__) || defined(__APPLE__)
 #define vfork fork
 #endif
 
@@ -85,32 +86,10 @@ ShellManager::ShellManager(ConstArrayView<EnvVarDesc> builtin_env_vars)
 namespace
 {
 
-struct Pipe
-{
-    Pipe(bool create = true)
-        : m_fd{-1, -1}
-    {
-        if (create and ::pipe(m_fd) < 0)
-            throw runtime_error(format("unable to create pipe (fds: {}/{}; errno: {})", m_fd[0], m_fd[1], ::strerror(errno)));
-    }
-    ~Pipe() { close_read_fd(); close_write_fd(); }
-
-    int read_fd() const { return m_fd[0]; }
-    int write_fd() const { return m_fd[1]; }
-
-    void close_read_fd() { close_fd(m_fd[0]); }
-    void close_write_fd() { close_fd(m_fd[1]); }
-
-private:
-    void close_fd(int& fd) { if (fd != -1) { close(fd); fd = -1; } }
-    int m_fd[2];
-};
-
-template<typename Func>
-pid_t spawn_shell(const char* shell, StringView cmdline,
+Shell spawn_shell(const char* shell, StringView cmdline,
                   ConstArrayView<String> params,
                   ConstArrayView<String> kak_env,
-                  Func setup_child) noexcept
+                  bool open_stdin) noexcept
 {
     Vector<const char*> envptrs;
     for (char** envp = environ; *envp; ++envp)
@@ -127,43 +106,70 @@ pid_t spawn_shell(const char* shell, StringView cmdline,
         execparams.push_back(param.c_str());
     execparams.push_back(nullptr);
 
-    if (pid_t pid = vfork())
-        return pid;
+    auto make_pipe = []() -> Array<UniqueFd, 2> {
+        if (int pipefd[2] = {-1, -1}; ::pipe(pipefd) == 0)
+            return {UniqueFd{pipefd[0]}, UniqueFd{pipefd[1]}};
+        throw runtime_error(format("unable to create pipe, errno: {}", ::strerror(errno)));
+    };
 
-    setup_child();
+    auto stdin_pipe = open_stdin ? make_pipe() : Array{UniqueFd{open("/dev/null", O_RDONLY)}, UniqueFd{}};
+    auto stdout_pipe = make_pipe();
+    auto stderr_pipe = make_pipe();
+    if (pid_t pid = vfork())
+        return {pid, std::move(stdin_pipe[1]), std::move(stdout_pipe[0]), std::move(stderr_pipe[0])};
+
+    constexpr auto renamefd = [](int oldfd, int newfd) {
+        if (oldfd == newfd)
+            return;
+        dup2(oldfd, newfd);
+        close(oldfd);
+    };
+
+    renamefd((int)stdin_pipe[0], 0);
+    renamefd((int)stdout_pipe[1], 1);
+    renamefd((int)stderr_pipe[1], 2);
+
+    close((int)stdin_pipe[1]);
+    close((int)stdout_pipe[0]);
+    close((int)stderr_pipe[0]);
 
     execve(shell, (char* const*)execparams.data(), (char* const*)envptrs.data());
     char buffer[1024];
-    write(STDERR_FILENO, format_to(buffer, "execve failed: {}\n", errno));
+    write(STDERR_FILENO, format_to(buffer, "execve failed: {}\n", strerror(errno)));
     _exit(-1);
-    return -1;
+    return {-1, {}, {}, {}};
 }
 
 template<typename GetValue>
-Vector<String> generate_env(StringView cmdline, const Context& context, GetValue&& get_value)
+Vector<String> generate_env(StringView cmdline, ConstArrayView<String> params, const Context& context, GetValue&& get_value)
 {
     static const Regex re(R"(\bkak_(quoted_)?(\w+)\b)");
 
     Vector<String> env;
-    for (auto&& match : RegexIterator{cmdline.begin(), cmdline.end(), re})
-    {
-        StringView name{match[2].first, match[2].second};
-        StringView shell_name{match[0].first, match[0].second};
-
-        auto match_name = [&](const String& s) {
-            return s.substr(0_byte, shell_name.length()) == shell_name and
-                   s.substr(shell_name.length(), 1_byte) == "=";
-        };
-        if (any_of(env, match_name))
-            continue;
-
-        try
+    auto add_matches = [&](StringView s) {
+        for (auto&& match : RegexIterator{s.begin(), s.end(), re})
         {
-            StringView quoted{match[1].first, match[1].second};
-            Quoting quoting = match[1].matched ? Quoting::Shell : Quoting::Raw;
-            env.push_back(format("kak_{}{}={}", quoted, name, get_value(name, quoting)));
-        } catch (runtime_error&) {}
-    }
+            StringView name{match[2].first, match[2].second};
+            StringView shell_name{match[0].first, match[0].second};
+
+            auto match_name = [&](const String& s) {
+                return s.substr(0_byte, shell_name.length()) == shell_name and
+                       s.substr(shell_name.length(), 1_byte) == "=";
+            };
+            if (any_of(env, match_name))
+                continue;
+
+            try
+            {
+                StringView quoted{match[1].first, match[1].second};
+                Quoting quoting = match[1].matched ? Quoting::Shell : Quoting::Raw;
+                env.push_back(format("kak_{}{}={}", quoted, name, get_value(name, quoting)));
+            } catch (runtime_error&) {}
+        }
+    };
+    add_matches(cmdline);
+    for (auto&& param : params)
+        add_matches(param);
 
     return env;
 }
@@ -192,23 +198,27 @@ FDWatcher make_reader(int fd, String& contents, OnClose&& on_close)
     }};
 }
 
-FDWatcher make_pipe_writer(Pipe& pipe, StringView contents)
+FDWatcher make_pipe_writer(UniqueFd& fd, const FunctionRef<StringView ()>& generator)
 {
-    int flags = fcntl(pipe.write_fd(), F_GETFL, 0);
-    fcntl(pipe.write_fd(), F_SETFL, flags | O_NONBLOCK);
-    return {pipe.write_fd(), FdEvents::Write, EventMode::Urgent,
-            [contents, &pipe](FDWatcher& watcher, FdEvents, EventMode) mutable {
-        while (fd_writable(pipe.write_fd()))
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    fcntl((int)fd, F_SETFL, flags | O_NONBLOCK);
+    return {(int)fd, FdEvents::Write, EventMode::Urgent,
+            [&generator, &fd, contents=generator()](FDWatcher& watcher, FdEvents, EventMode) mutable {
+        while (fd_writable((int)fd))
         {
-            ssize_t size = ::write(pipe.write_fd(), contents.begin(),
+            ssize_t size = ::write((int)fd, contents.begin(),
                                    (size_t)contents.length());
             if (size > 0)
+            {
                 contents = contents.substr(ByteCount{(int)size});
+                if (contents.empty())
+                    contents = generator();
+            }
             if (size == -1 and (errno == EAGAIN or errno == EWOULDBLOCK))
                 return;
             if (size < 0 or contents.empty())
             {
-                pipe.close_write_fd();
+                fd.close();
                 watcher.disable();
                 return;
             }
@@ -225,9 +235,11 @@ struct CommandFifos
     CommandFifos(Context& context, const ShellContext& shell_context)
       : base_dir(format("{}/kak-fifo.XXXXXX", tmpdir())),
         command_watcher([&] {
-            mkdtemp(base_dir.data()),
-            mkfifo(command_fifo_path().c_str(), 0600);
-            mkfifo(response_fifo_path().c_str(), 0600);
+            if (mkdtemp(base_dir.data()) == nullptr or
+                mkfifo(command_fifo_path().c_str(), 0600) != 0 or
+                mkfifo(response_fifo_path().c_str(), 0600) != 0)
+                throw runtime_error(format("unable to create command/response fifos, errno: {}", ::strerror(errno)));
+
             int fd = open(command_fifo_path().c_str(), O_RDONLY | O_NONBLOCK);
             return make_reader(fd, command, [&, fd](bool graceful) {
                 if (not graceful)
@@ -258,19 +270,19 @@ struct CommandFifos
 }
 
 std::pair<String, int> ShellManager::eval(
-    StringView cmdline, const Context& context, StringView input,
+    StringView cmdline, const Context& context, FunctionRef<StringView ()> input_generator,
     Flags flags, const ShellContext& shell_context)
 {
     const DebugFlags debug_flags = context.options()["debug"].get<DebugFlags>();
     const bool profile = debug_flags & DebugFlags::Profile;
     if (debug_flags & DebugFlags::Shell)
-        write_to_debug_buffer(format("shell:\n{}\n----\n", cmdline));
+        write_to_debug_buffer(format("shell:\n{}\n----\nargs: {}\n----\n", cmdline, join(shell_context.params | transform(shell_quote), ' ')));
 
     auto start_time = profile ? Clock::now() : Clock::time_point{};
 
     Optional<CommandFifos> command_fifos;
 
-    auto kak_env = generate_env(cmdline, context, [&](StringView name, Quoting quoting) {
+    auto kak_env = generate_env(cmdline, shell_context.params, context, [&](StringView name, Quoting quoting) {
         if (name == "command_fifo" or name == "response_fifo")
         {
             if (not command_fifos)
@@ -285,42 +297,13 @@ std::pair<String, int> ShellManager::eval(
     });
 
     auto spawn_time = profile ? Clock::now() : Clock::time_point{};
-
-    Pipe child_stdin{not input.empty()}, child_stdout, child_stderr;
-    pid_t pid = spawn_shell(m_shell.c_str(), cmdline, shell_context.params, kak_env,
-                            [&child_stdin, &child_stdout, &child_stderr] {
-        auto move = [](int oldfd, int newfd)
-        {
-            if (oldfd == newfd)
-                return;
-            dup2(oldfd, newfd); close(oldfd);
-        };
-
-        if (child_stdin.read_fd() != -1)
-        {
-            close(child_stdin.write_fd());
-            move(child_stdin.read_fd(), 0);
-        }
-        else
-            move(open("/dev/null", O_RDONLY), 0);
-
-        close(child_stdout.read_fd());
-        move(child_stdout.write_fd(), 1);
-
-        close(child_stderr.read_fd());
-        move(child_stderr.write_fd(), 2);
-    });
-
-    child_stdin.close_read_fd();
-    child_stdout.close_write_fd();
-    child_stderr.close_write_fd();
-
+    auto shell = spawn_shell(m_shell.c_str(), cmdline, shell_context.params, kak_env, true);
     auto wait_time = Clock::now();
 
     String stdout_contents, stderr_contents;
-    auto stdout_reader = make_reader(child_stdout.read_fd(), stdout_contents, [&](bool){ child_stdout.close_read_fd(); });
-    auto stderr_reader = make_reader(child_stderr.read_fd(), stderr_contents, [&](bool){ child_stderr.close_read_fd(); });
-    auto stdin_writer = make_pipe_writer(child_stdin, input);
+    auto stdout_reader = make_reader((int)shell.out, stdout_contents, [&](bool){ shell.out.close(); });
+    auto stderr_reader = make_reader((int)shell.err, stderr_contents, [&](bool){ shell.err.close(); });
+    auto stdin_writer = make_pipe_writer(shell.in, input_generator);
 
     // block SIGCHLD to make sure we wont receive it before
     // our call to pselect, that will end up blocking indefinitly.
@@ -328,40 +311,32 @@ std::pair<String, int> ShellManager::eval(
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
     sigprocmask(SIG_BLOCK, &mask, &orig_mask);
-    auto restore_mask = on_scope_end([&] { sigprocmask(SIG_SETMASK, &orig_mask, nullptr); });
+    auto restore_mask = OnScopeEnd([&] { sigprocmask(SIG_SETMASK, &orig_mask, nullptr); });
 
     int status = 0;
     // check for termination now that SIGCHLD is blocked
-    bool terminated = waitpid(pid, &status, WNOHANG) != 0;
+    bool terminated = waitpid((int)shell.pid, &status, WNOHANG) != 0;
     bool failed = false;
 
     using namespace std::chrono;
-    static constexpr seconds wait_timeout{1};
-    Optional<DisplayLine> previous_status;
-    Timer wait_timer{wait_time + wait_timeout, [&](Timer& timer) {
-        if (not context.has_client())
-            return;
+    BusyIndicator busy_indicator{context, [&](seconds elapsed) {
+        return DisplayLine{format("waiting for shell command to finish{} ({}s)",
+                                  terminated ? " (shell terminated)" : "", elapsed.count()),
+                           context.faces()[failed ? "Error" : "Information"]};
+    }};
 
-        const auto now = Clock::now();
-        timer.set_next_date(now + wait_timeout);
-        auto& client = context.client();
-        if (not previous_status)
-            previous_status = client.current_status();
-
-        client.print_status({format("waiting for shell command to finish{} ({}s)",
-                                     terminated ? " (shell terminated)" : "",
-                                     duration_cast<seconds>(now - wait_time).count()),
-                             context.faces()[failed ? "Error" : "Information"]});
-        client.redraw_ifn();
-    }, EventMode::Urgent};
-
-    while (not terminated or child_stdin.write_fd() != -1 or
-           ((flags & Flags::WaitForStdout) and
-            (child_stdout.read_fd() != -1 or child_stderr.read_fd() != -1)))
+    bool cancelling = false;
+    while (not terminated or shell.in or
+           ((flags & Flags::WaitForStdout) and (shell.out or shell.err)))
     {
         try
         {
             EventManager::instance().handle_next_events(EventMode::Urgent, &orig_mask);
+        }
+        catch (cancel&)
+        {
+            kill((int)shell.pid, SIGINT);
+            cancelling = true;
         }
         catch (runtime_error& error)
         {
@@ -369,7 +344,7 @@ std::pair<String, int> ShellManager::eval(
             failed = true;
         }
         if (not terminated)
-            terminated = waitpid(pid, &status, WNOHANG) == pid;
+            terminated = waitpid((int)shell.pid, &status, WNOHANG) == (int)shell.pid;
     }
 
     if (not stderr_contents.empty())
@@ -385,13 +360,22 @@ std::pair<String, int> ShellManager::eval(
                                      (size_t)full.count(), (size_t)spawn.count(), (size_t)wait.count()));
     }
 
-    if (previous_status) // restore the status line
-    {
-        context.print_status(std::move(*previous_status));
-        context.client().redraw_ifn();
-    }
+    if (cancelling)
+        throw cancel{};
 
     return { std::move(stdout_contents), WIFEXITED(status) ? WEXITSTATUS(status) : -1 };
+}
+
+Shell ShellManager::spawn(StringView cmdline, const Context& context,
+                          bool open_stdin, const ShellContext& shell_context)
+{
+    auto kak_env = generate_env(cmdline, shell_context.params, context, [&](StringView name, Quoting quoting) {
+        if (auto it = shell_context.env_vars.find(name); it != shell_context.env_vars.end())
+            return it->value;
+        return join(get_val(name, context) | transform(quoter(quoting)), ' ', false);
+    });
+
+    return spawn_shell(m_shell.c_str(), cmdline, shell_context.params, kak_env, open_stdin);
 }
 
 Vector<String> ShellManager::get_val(StringView name, const Context& context) const

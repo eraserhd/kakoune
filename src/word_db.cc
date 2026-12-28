@@ -2,10 +2,10 @@
 
 #include "buffer.hh"
 #include "line_modification.hh"
-#include "option_types.hh"
 #include "unit_tests.hh"
-#include "utils.hh"
 #include "value.hh"
+#include "word_splitter.hh"
+#include "option_manager.hh"
 
 namespace Kakoune
 {
@@ -19,58 +19,6 @@ WordDB& get_word_db(const Buffer& buffer)
     return cache_val.as<WordDB>();
 }
 
-struct WordSplitter
-{
-    struct Iterator
-    {
-        Iterator(const char* begin, const WordSplitter& splitter)
-            : m_word_begin{begin}, m_word_end{begin}, m_splitter{&splitter}
-        { operator++(); }
-
-        StringView operator*() const { return {m_word_begin, m_word_end}; }
-
-        Iterator& operator++()
-        {
-            const auto* end = m_splitter->m_content.end();
-            auto extra_chars = m_splitter->m_extra_word_chars;
-
-            while (true)
-            {
-                m_word_begin = m_word_end;
-                while (m_word_begin != end and not is_word(utf8::codepoint(m_word_begin, end), extra_chars))
-                    utf8::to_next(m_word_begin, end);
-                m_word_end = m_word_begin;
-                CharCount word_len = 0;
-                while (m_word_end != end and is_word(utf8::codepoint(m_word_end, end), extra_chars))
-                {
-                    utf8::to_next(m_word_end, end);
-                    ++word_len;
-                }
-                if (m_word_begin == end or word_len < WordDB::max_word_len)
-                    break;
-            }
-
-            return *this;
-        }
-
-        friend bool operator==(const Iterator& lhs, const Iterator& rhs)
-        { return lhs.m_word_begin == rhs.m_word_begin and lhs.m_word_end == rhs.m_word_end; }
-
-        friend bool operator!=(const Iterator& lhs, const Iterator& rhs)
-        { return not (lhs == rhs); }
-
-        const char* m_word_begin;
-        const char* m_word_end;
-        const WordSplitter* m_splitter;
-    };
-
-    StringView m_content;
-    ConstArrayView<Codepoint> m_extra_word_chars;
-
-    Iterator begin() const { return {m_content.begin(), *this}; }
-    Iterator end()   const { return {m_content.end(), *this}; }
-};
-
 static ConstArrayView<Codepoint> get_extra_word_chars(const Buffer& buffer)
 {
     return buffer.options()["extra_word_chars"].get<Vector<Codepoint, MemoryDomain::Options>>();
@@ -80,14 +28,15 @@ void WordDB::add_words(StringView line, ConstArrayView<Codepoint> extra_word_cha
 {
     for (auto&& w : WordSplitter{line, extra_word_chars})
     {
-        auto it = m_words.find(w);
-        if (it != m_words.end())
-            ++it->value.refcount;
+        auto hash = hash_value(w);
+        auto index = m_words.find_index(w, hash);
+        if (index >= 0)
+            ++m_words.item(index).value.refcount;
         else
         {
-            auto word = intern(w);
+            auto word = intern(w, hash);
             auto view = word->strview();
-            m_words.insert({view, {std::move(word), used_letters(view), 1}});
+            m_words.insert({view, {std::move(word), used_letters(view), 1}}, hash);
         }
     }
 }
@@ -231,7 +180,7 @@ UnitTest test_word_db{[]()
                        });
     };
 
-    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create({lines})...}; };
+    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create(lines)...}; };
 
     Buffer buffer("test", Buffer::Flags::None,
                   make_lines("tchou mutch\n", "tchou kanaky tchou\n", "\n", "tchaa tchaa\n", "allo\n"));

@@ -101,6 +101,11 @@ Expansions with the type `sh` are executed as shell-scripts, and whatever
 the script prints to standard output replaces the expansion. For example,
 the command `echo %sh{date}` will echo the output of the `date` command.
 
+Kakoune will block user input until the script is complete. If you want to
+run a process in the background, note that Kakoune will also wait for the
+script's stdout and stderr to be closed. You can redirect stdout and stderr
+of your long running background process to avoid blocking.
+
 TIP: If a shell expansion writes to standard error, that output is appended to
 Kakoune's `\*debug*` buffer. If you're trying to debug a shell expansion,
 check the debug buffer with `:buffer \*debug*` to see if anything shows up.
@@ -146,14 +151,16 @@ and unquote them, then execute the resulting `set` command, which sets
 the shell's argument variables to the items from `$kak_selections`. The
 `while` loop with `shift` iterates through the arguments one by one.
 
-Only variables actually mentioned in the body of the shell expansion will
-be exported into the shell's environment. For example:
+Only variables actually mentioned in the body of the shell expansion or
+in passed arguments will be exported into the shell's environment.
+
+For example:
 
 ----
 echo %sh{ env | grep ^kak_ }
 ----
 
-... will find none of Kakoune's special environment variables, but:
+... will not find any of Kakoune's special environment variables, but:
 
 ----
 echo %sh{ env | grep ^kak_ # kak_session }
@@ -161,6 +168,15 @@ echo %sh{ env | grep ^kak_ # kak_session }
 
 ... will find the `$kak_session` variable because it was mentioned by name
 in a comment, even though it wasn't directly used.
+
+----
+define-command -params .. eval-shell %{ echo %sh{ eval "$@" } }
+eval-shell 'echo $kak_session'
+----
+
+... will also find the `$kak_session` variable because it was mentioned by name
+in the command arguments, which are automatically made available to shell blocks
+as "$@"
 
 TIP: These environment variables are also available in other contexts where
 Kakoune uses a shell command, such as the `|`, `!` or `$` normal mode commands
@@ -215,8 +231,7 @@ The following expansions are supported (with required context _in italics_):
     number of lines in the current buffer
 
 *%val{buflist}*::
-    quoted list of the names of currently-open buffers (as seen in
-    `%val{bufname}`)
+    list of the names of currently-open buffers (as seen in %val{bufname})
 
 *%val{bufname}*::
     _in buffer, window scope_ +
@@ -295,6 +310,11 @@ The following expansions are supported (with required context _in italics_):
     history), and each _modification_ is presented as in
     `%val{uncommitted_modifications}`.
 
+*%val{history_since_id}*::
+    _in buffer, window scope_ +
+    a partial history of the buffer in the same format as `%val{history}`
+    starting after entry _id_
+
 *%val{history_id}*::
     _in buffer, window scope_ +
     history id of the current buffer, an integer value which refers to a
@@ -318,6 +338,9 @@ The following expansions are supported (with required context _in italics_):
     a pipe-separted list of words including `inner` if the user wants
     an inner selection, `to_begin` if the user wants to select to the
     beginning, and `to_end` if the user wants to select to the end
+
+*%val{recording_register}*::
+    the register being recorded to if currently recording a macro, empty when not recording
 
 *%val{register}*::
     _in `map` command <keys> parameter and `<a-;>` from the object menu_ +
@@ -373,6 +396,10 @@ The following expansions are supported (with required context _in italics_):
     _in window scope_ +
     unquoted list of the lengths (in codepoints) of the selections
 
+*%val{selection_count}*::
+    _in window scope_ +
+    the number of selections
+
 *%val{session}*::
     name of the current session
 
@@ -417,7 +444,7 @@ The following expansions are supported (with required context _in italics_):
     _in window scope_ +
     list of coordinates and dimensions of the buffer-space
     available on the current window, in the following format:
-    `<coord_x> <coord_y> <width> <height>`
+    `<coord_y> <coord_x> <height> <width>`
 
 Values in the above list that do not mention a context are available
 everywhere.
@@ -425,3 +452,8 @@ everywhere.
 A value described as a "quoted list" will follow the rules of Kakoune string
 quoting (See <<command-parsing#,`:doc command-parsing`>>). An "unquoted list"
 cannot contain any special characters that would require quoting.
+
+== Recursive Expansions
+
+Expansions with the type `exp` expand their content, the same way doubly
+quoted strings do except that double quotes don't need to be escaped.

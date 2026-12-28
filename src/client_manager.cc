@@ -2,7 +2,7 @@
 
 #include "buffer_manager.hh"
 #include "command_manager.hh"
-#include "event_manager.hh"
+#include "hook_manager.hh"
 #include "face_registry.hh"
 #include "file.hh"
 #include "ranges.hh"
@@ -45,13 +45,21 @@ String ClientManager::generate_name() const
     }
 }
 
-Client* ClientManager::create_client(std::unique_ptr<UserInterface>&& ui, int pid,
+Client* ClientManager::create_client(UniquePtr<UserInterface>&& ui, int pid,
                                      String name, EnvVarMap env_vars, StringView init_cmds,
-                                     Optional<BufferCoord> init_coord,
+                                     StringView init_buffer, Optional<BufferCoord> init_coord,
                                      Client::OnExitCallback on_exit)
 {
-    Buffer& buffer = BufferManager::instance().get_first_buffer();
-    WindowAndSelections ws = get_free_window(buffer);
+    Buffer* buffer = nullptr;
+    if (not init_buffer.empty())
+        buffer = BufferManager::instance().get_buffer_ifp(init_buffer);
+    if (buffer == nullptr)
+        buffer = &BufferManager::instance().get_first_buffer();
+
+    buffer->flags() |= Buffer::Flags::Locked;
+    OnScopeEnd unlock{[&] { buffer->flags() &= ~Buffer::Flags::Locked; }};
+
+    WindowAndSelections ws = get_free_window(*buffer);
     Client* client = new Client{std::move(ui), std::move(ws.window),
                                 std::move(ws.selections), pid,
                                 std::move(env_vars),
@@ -59,24 +67,28 @@ Client* ClientManager::create_client(std::unique_ptr<UserInterface>&& ui, int pi
                                 std::move(on_exit)};
     m_clients.emplace_back(client);
 
+    auto& context = client->context();
+    if (context.buffer().name() == "*scratch*")
+        context.print_status({"This *scratch* buffer won't be automatically saved",
+                              context.faces()["Information"]});
+
     if (init_coord)
     {
-        auto& selections = client->context().selections_write_only();
-        selections = SelectionList(buffer, buffer.clamp(*init_coord));
-        client->context().window().center_line(init_coord->line);
+        context.selections_write_only() = SelectionList(*buffer, context.buffer().clamp(*init_coord));
+        context.window().center_line(init_coord->line);
     }
+
+    unlock.trigger();
 
     try
     {
-        auto& context = client->context();
         context.hooks().run_hook(Hook::ClientCreate, context.name(), context);
         CommandManager::instance().execute(init_cmds, context);
     }
     catch (Kakoune::runtime_error& error)
     {
-        client->context().print_status({error.what().str(), client->context().faces()["Error"]});
-        client->context().hooks().run_hook(Hook::RuntimeError, error.what(),
-                                           client->context());
+        context.print_status({error.what().str(), context.faces()["Error"]});
+        context.hooks().run_hook(Hook::RuntimeError, error.what(), context);
     }
 
     // Do not return the client if it already got moved to the trash
@@ -145,16 +157,15 @@ WindowAndSelections ClientManager::get_free_window(Buffer& buffer)
                       { return &ws.window->buffer() == &buffer; });
 
     if (it == m_free_windows.rend())
-        return { std::make_unique<Window>(buffer), { buffer, Selection{} } };
+        return { make_unique_ptr<Window>(buffer), { buffer, Selection{} } };
 
-    it->window->force_redraw();
     WindowAndSelections res = std::move(*it);
     m_free_windows.erase(it.base()-1);
     res.selections.update();
     return res;
 }
 
-void ClientManager::add_free_window(std::unique_ptr<Window>&& window, SelectionList selections)
+void ClientManager::add_free_window(UniquePtr<Window>&& window, SelectionList selections)
 {
     if (not contains(BufferManager::instance(), &window->buffer()))
     {
@@ -171,7 +182,7 @@ void ClientManager::ensure_no_client_uses_buffer(Buffer& buffer)
     for (auto& client : m_clients)
         client->context().forget_buffer(buffer);
 
-    Vector<std::unique_ptr<Window>> removed_windows;
+    Vector<UniquePtr<Window>> removed_windows;
     m_free_windows.erase(remove_if(m_free_windows,
                                    [&buffer, &removed_windows](WindowAndSelections& ws) {
                                        if (&ws.window->buffer() != &buffer)
@@ -230,7 +241,7 @@ void ClientManager::redraw_clients() const
 CandidateList ClientManager::complete_client_name(StringView prefix,
                                                   ByteCount cursor_pos) const
 {
-    auto c = m_clients | transform([](const std::unique_ptr<Client>& c) -> const String&
+    auto c = m_clients | transform([](const UniquePtr<Client>& c) -> const String&
                                    { return c->context().name(); });
     return complete(prefix, cursor_pos, c);
 }

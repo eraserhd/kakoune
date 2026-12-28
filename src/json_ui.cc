@@ -8,6 +8,7 @@
 #include "keys.hh"
 #include "ranges.hh"
 #include "string_utils.hh"
+#include "format.hh"
 
 #include <cstdio>
 #include <utility>
@@ -27,7 +28,7 @@ String to_json(Color color)
     if (color.color == Kakoune::Color::RGB)
     {
         char buffer[10];
-        sprintf(buffer, R"("#%02x%02x%02x")", color.r, color.g, color.b);
+        format_to(buffer, R"("#{:02}{:02}{:02}")", hex(color.r), hex(color.g), hex(color.b));
         return buffer;
     }
     return to_json(to_string(color));
@@ -38,6 +39,8 @@ String to_json(Attribute attributes)
     struct Attr { Attribute attr; StringView name; }
     attrs[] {
         { Attribute::Underline, "underline" },
+        { Attribute::CurlyUnderline, "curly_underline" },
+        { Attribute::DoubleUnderline, "double_underline" },
         { Attribute::Reverse, "reverse" },
         { Attribute::Blink, "blink" },
         { Attribute::Bold, "bold" },
@@ -71,6 +74,11 @@ String to_json(const DisplayLine& line)
     return to_json(line.atoms());
 }
 
+String to_json(ColumnCount column)
+{
+    return format("{}", column);
+}
+
 String to_json(DisplayCoord coord)
 {
     return format(R"(\{ "line": {}, "column": {} })", coord.line, coord.column);
@@ -101,12 +109,14 @@ String to_json(InfoStyle style)
     return "";
 }
 
-String to_json(CursorMode mode)
+String to_json(StatusStyle style)
 {
-    switch (mode)
+    switch (style)
     {
-        case CursorMode::Prompt: return R"("prompt")";
-        case CursorMode::Buffer: return R"("buffer")";
+        case StatusStyle::Status: return R"("status")";
+        case StatusStyle::Command: return R"("command")";
+        case StatusStyle::Search: return R"("search")";
+        case StatusStyle::Prompt: return R"("prompt")";
     }
     return "";
 }
@@ -142,17 +152,22 @@ JsonUI::JsonUI()
     set_signal_handler(SIGINT, SIG_DFL);
 }
 
-void JsonUI::draw(const DisplayBuffer& display_buffer,
-                  const Face& default_face, const Face& padding_face)
+void JsonUI::draw(const DisplayBuffer& display_buffer, DisplayCoord cursor_pos,
+                  const Face& default_face, const Face& padding_face,
+                  ColumnCount widget_columns)
 {
-    rpc_call("draw", display_buffer.lines(), default_face, padding_face);
+    rpc_call("draw", display_buffer.lines(), cursor_pos, default_face, padding_face,
+             widget_columns);
 }
 
-void JsonUI::draw_status(const DisplayLine& status_line,
+void JsonUI::draw_status(const DisplayLine& prompt,
+                         const DisplayLine& content,
+                         const ColumnCount cursor_pos,
                          const DisplayLine& mode_line,
-                         const Face& default_face)
+                         const Face& default_face,
+                         StatusStyle style)
 {
-    rpc_call("draw_status", status_line, mode_line, default_face);
+    rpc_call("draw_status", prompt, content, cursor_pos, mode_line, default_face, style);
 }
 
 
@@ -185,11 +200,6 @@ void JsonUI::info_hide()
     rpc_call("info_hide");
 }
 
-void JsonUI::set_cursor(CursorMode mode, DisplayCoord coord)
-{
-    rpc_call("set_cursor", mode, coord);
-}
-
 void JsonUI::refresh(bool force)
 {
     rpc_call("refresh", force);
@@ -208,6 +218,11 @@ DisplayCoord JsonUI::dimensions()
 void JsonUI::set_on_key(OnKeyCallback callback)
 {
     m_on_key = std::move(callback);
+}
+
+void JsonUI::set_on_paste(OnPasteCallback callback)
+{
+    m_on_paste = std::move(callback);
 }
 
 void JsonUI::eval_json(const Value& json)
@@ -249,6 +264,13 @@ void JsonUI::eval_json(const Value& json)
                 m_on_key(key);
         }
     }
+    else if (method == "paste")
+    {
+        if (params.size() != 1 or not params[0].is_a<String>())
+            throw invalid_rpc_request("paste requires a string parameter");
+        if (m_on_paste)
+            m_on_paste(params[0].as<String>());
+    }
     else if (method == "mouse_move")
     {
         if (params.size() != 2)
@@ -276,12 +298,12 @@ void JsonUI::eval_json(const Value& json)
     }
     else if (method == "scroll")
     {
-        if (params.size() != 1)
-            throw invalid_rpc_request("scroll needs an amount");
-        else if (not params[0].is_a<int>())
-            throw invalid_rpc_request("scroll amount is not an integer");
-        m_on_key({Key::Modifiers::Scroll, (Codepoint)params[0].as<int>()});
-
+        if (params.size() != 3)
+            throw invalid_rpc_request("scroll needs an amount and coordinates");
+        else if (not params[0].is_a<int>() or not params[1].is_a<int>() or not params[2].is_a<int>())
+            throw invalid_rpc_request("scroll parameters are not integers");
+        m_on_key({Key::Modifiers::Scroll | (Key::Modifiers)(params[0].as<int>() << 16),
+                  encode_coord({params[1].as<int>(), params[2].as<int>()})});
     }
     else if (method == "menu_select")
     {

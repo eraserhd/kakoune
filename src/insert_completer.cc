@@ -2,21 +2,24 @@
 
 #include "buffer_manager.hh"
 #include "buffer_utils.hh"
-#include "client.hh"
+#include "debug.hh"
 #include "command_manager.hh"
 #include "changes.hh"
 #include "context.hh"
+#include "client.hh"
 #include "display_buffer.hh"
 #include "face_registry.hh"
 #include "file.hh"
+#include "hook_manager.hh"
+#include "option_manager.hh"
 #include "regex.hh"
 #include "window.hh"
 #include "word_db.hh"
+#include "word_splitter.hh"
 #include "option_types.hh"
 #include "utf8_iterator.hh"
 #include "user_interface.hh"
 
-#include <numeric>
 #include <utility>
 
 namespace Kakoune
@@ -87,7 +90,7 @@ InsertCompletion complete_word(const SelectionList& sels,
     for (int i = 0; i < sels.size(); ++i)
     {
         int len = 0;
-        auto is_short_enough_word = [&] (Codepoint c) { return len++ < WordDB::max_word_len && is_word_pred(c); };
+        auto is_short_enough_word = [&] (Codepoint c) { return len++ < WordSplitter::max_word_len and is_word_pred(c); };
 
         Utf8It end{buffer.iterator_at(sels[i].cursor()), buffer};
         Utf8It begin = end-1;
@@ -103,7 +106,7 @@ InsertCompletion complete_word(const SelectionList& sels,
 
         skip_while(end, buffer.end(), is_short_enough_word);
 
-        if (len <= WordDB::max_word_len)
+        if (len <= WordSplitter::max_word_len)
         {
             StringView word = buffer.substr(begin.base().coord(), end.base().coord());
             ++sel_word_counts[word];
@@ -112,7 +115,7 @@ InsertCompletion complete_word(const SelectionList& sels,
 
     struct RankedMatchAndBuffer : RankedMatch
     {
-        RankedMatchAndBuffer(RankedMatch  m, const Buffer* b)
+        RankedMatchAndBuffer(RankedMatch m, const Buffer* b)
             : RankedMatch{std::move(m)}, buffer{b} {}
 
         using RankedMatch::operator==;
@@ -123,9 +126,9 @@ InsertCompletion complete_word(const SelectionList& sels,
     };
 
     auto& word_db = get_word_db(buffer);
-    Vector<RankedMatchAndBuffer> matches = word_db.find_matching(prefix)
-                                         | transform([&](auto& m) { return RankedMatchAndBuffer{m, &buffer}; })
-                                         | gather<Vector>();
+    auto matches = word_db.find_matching(prefix)
+                 | transform([&](auto& m) { return RankedMatchAndBuffer{m, &buffer}; })
+                 | gather<Vector<RankedMatchAndBuffer>>();
     // Remove words that are being edited
     for (auto& word_count : sel_word_counts)
     {
@@ -164,14 +167,14 @@ InsertCompletion complete_word(const SelectionList& sels,
     constexpr size_t max_count = 100;
     // Gather best max_count matches
     InsertCompletion::CandidateList candidates;
-    candidates.reserve(std::min(matches.size(), max_count));
+    candidates.reserve(std::min(matches.size(), max_count) + 1);
 
     for_n_best(matches, max_count, [](auto& lhs, auto& rhs) { return rhs < lhs; },
                [&](RankedMatchAndBuffer& m) {
         if (not candidates.empty() and candidates.back().completion == m.candidate())
             return false;
         DisplayLine menu_entry;
-        if (other_buffers && m.buffer)
+        if (other_buffers and m.buffer)
         {
             const auto pad_len = longest + 1 - m.candidate().char_length();
             menu_entry.push_back({ m.candidate().str(), {} });
@@ -229,7 +232,7 @@ InsertCompletion complete_filename(const SelectionList& sels,
         for (auto dir : options["path"].get<StringList>())
         {
             dir = real_path(parse_filename(dir, (buffer.flags() & Buffer::Flags::File) ?
-                                           split_path(buffer.name()).first : StringView{}));
+                                           split_path(buffer.filename()).first : StringView{}));
 
             if (not dir.empty() and dir.back() != '/')
                 dir += '/';
@@ -298,10 +301,11 @@ InsertCompletion complete_option(const SelectionList& sels,
     StringView query = buffer.substr(coord, cursor_pos);
     Vector<RankedMatchAndInfo> matches;
 
-    for (auto& candidate : opt.list)
+    for (auto&& [i, candidate] : opt.list | enumerate())
     {
         if (RankedMatchAndInfo match{std::get<0>(candidate), query})
         {
+            match.set_input_sequence_number(i);
             match.on_select = std::get<1>(candidate);
             auto& menu = std::get<2>(candidate);
             match.menu_entry = not menu.empty() ?
@@ -314,19 +318,19 @@ InsertCompletion complete_option(const SelectionList& sels,
 
     constexpr size_t max_count = 100;
     // Gather best max_count matches
-    auto greater = [](auto& lhs, auto& rhs) { return rhs < lhs; };
-    auto first = matches.begin(), last = matches.end();
-    std::make_heap(first, last, greater);
     InsertCompletion::CandidateList candidates;
-    candidates.reserve(std::min(matches.size(), max_count));
-    candidates.reserve(matches.size());
-    while (candidates.size() < max_count and first != last)
-    {
-        if (candidates.empty() or candidates.back().completion != first->candidate())
-            candidates.push_back({ first->candidate().str(), first->on_select.str(),
-                                   std::move(first->menu_entry) });
-        std::pop_heap(first, last--, greater);
-    }
+    candidates.reserve(std::min(matches.size(), max_count) + 1);
+
+    for_n_best(matches, max_count, [](auto& lhs, auto& rhs) { return rhs < lhs; },
+               [&](RankedMatchAndInfo& m) {
+        if (not candidates.empty()
+            and candidates.back().completion == m.candidate()
+            and candidates.back().on_select == m.on_select)
+            return false;
+        candidates.push_back({ m.candidate().str(), m.on_select.str(),
+                               std::move(m.menu_entry) });
+        return true;
+    });
 
     auto end = cursor_pos;
     if (match[3].matched)
@@ -362,7 +366,7 @@ InsertCompletion complete_line(const SelectionList& sels,
     auto add_candidates = [&](const Buffer& buf) {
         for (LineCount l = 0_line; l < buf.line_count(); ++l)
         {
-            if (buf.name() == buffer.name() && l == cursor_pos.line)
+            if (&buf == &buffer and l == cursor_pos.line)
                 continue;
 
             StringView line = buf[l];
@@ -402,7 +406,10 @@ InsertCompletion complete_line(const SelectionList& sels,
 }
 
 InsertCompleter::InsertCompleter(Context& context)
-    : m_context(context), m_options(context.options()), m_faces(context.faces())
+    : m_context(context),
+      // local scopes might go away before completion ends, make sure to register on a long lived one
+      m_options(context.scope(false).options()),
+      m_faces(context.scope(false).faces())
 {
     m_options.register_watcher(*this);
 }
@@ -412,8 +419,9 @@ InsertCompleter::~InsertCompleter()
     m_options.unregister_watcher(*this);
 }
 
-void InsertCompleter::select(int index, bool relative, Vector<Key>& keystrokes)
+void InsertCompleter::select(int index, bool relative, FunctionRef<void (Key)> record_key)
 {
+    m_enabled = true;
     if (not setup_ifn())
         return;
 
@@ -448,12 +456,14 @@ void InsertCompleter::select(int index, bool relative, Vector<Key>& keystrokes)
         m_context.client().menu_select(m_current_candidate);
     }
 
-    for (auto i = 0_byte; i < prefix_len; ++i)
-        keystrokes.emplace_back(Key::Backspace);
-    for (auto i = 0_byte; i < suffix_len; ++i)
-        keystrokes.emplace_back(Key::Delete);
-    for (auto& c : candidate.completion)
-        keystrokes.emplace_back(c);
+    {
+        for (auto i = 0_byte; i < prefix_len; ++i)
+            record_key(Key::Backspace);
+        for (auto i = 0_byte; i < suffix_len; ++i)
+            record_key(Key::Delete);
+        for (auto& c : candidate.completion)
+            record_key(c);
+    }
 
     if (not candidate.on_select.empty())
         CommandManager::instance().execute(candidate.on_select, m_context);
@@ -461,7 +471,7 @@ void InsertCompleter::select(int index, bool relative, Vector<Key>& keystrokes)
 
 void InsertCompleter::update(bool allow_implicit)
 {
-    m_enabled = allow_implicit or m_explicit_completer;
+    m_enabled = allow_implicit;
     if (m_explicit_completer and try_complete(m_explicit_completer))
         return;
 
@@ -472,37 +482,49 @@ void InsertCompleter::update(bool allow_implicit)
 auto& get_first(BufferRange& range) { return range.begin; }
 auto& get_last(BufferRange& range) { return range.end; }
 
+bool InsertCompleter::has_candidate_selected() const
+{
+    return m_completions.is_valid() and m_current_candidate >= 0 and m_current_candidate < m_completions.candidates.size() - 1;
+}
+
+void InsertCompleter::try_accept()
+{
+    if (has_candidate_selected())
+        reset();
+}
+
 void InsertCompleter::reset()
 {
-    if (m_explicit_completer or m_completions.is_valid())
-    {
-        String hook_param;
-        if (m_context.has_client() and m_current_candidate >= 0 and m_current_candidate < m_completions.candidates.size() - 1)
-        {
-            auto& buffer = m_context.buffer();
-            update_ranges(buffer, m_completions.timestamp, m_inserted_ranges);
-            hook_param = join(m_inserted_ranges | filter([](auto&& r) { return not r.empty(); }) | transform([&](auto&& r) {
-                    return selection_to_string(ColumnType::Byte, buffer, {r.begin, buffer.char_prev(r.end)});
-                }), ' ');
-        }
+    if (not m_explicit_completer and not m_completions.is_valid())
+        return;
 
-        m_explicit_completer = nullptr;
-        m_completions = InsertCompletion{};
-        m_inserted_ranges.clear();
-        if (m_context.has_client())
-        {
-            m_context.client().menu_hide();
-            m_context.client().info_hide();
-            m_context.hooks().run_hook(Hook::InsertCompletionHide, hook_param, m_context);
-        }
+    String hook_param;
+    if (m_context.has_client() and has_candidate_selected())
+    {
+        auto& buffer = m_context.buffer();
+        update_ranges(buffer, m_completions.timestamp, m_inserted_ranges);
+        m_completions.timestamp = buffer.timestamp();
+
+        hook_param = join(m_inserted_ranges | filter([](auto&& r) { return not r.empty(); }) | transform([&](auto&& r) {
+                return selection_to_string(ColumnType::Byte, buffer, {r.begin, buffer.char_prev(r.end)});
+            }), ' ');
+    }
+
+    m_explicit_completer = nullptr;
+    m_completions = InsertCompletion{};
+    m_inserted_ranges.clear();
+    if (m_context.has_client())
+    {
+        m_context.client().menu_hide();
+        m_context.client().info_hide();
+        m_context.hooks().run_hook(Hook::InsertCompletionHide, hook_param, m_context);
     }
 }
 
 bool InsertCompleter::setup_ifn()
 {
-    if (!m_enabled)
+    if (not m_enabled)
         return false;
-    using namespace std::placeholders;
     if (not m_completions.is_valid())
     {
         auto& completers = m_options["completers"].get<InsertCompleterDescList>();

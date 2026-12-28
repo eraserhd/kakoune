@@ -1,7 +1,7 @@
 #include "remote.hh"
 
-#include "buffer_manager.hh"
 #include "buffer_utils.hh"
+#include "debug.hh"
 #include "client_manager.hh"
 #include "command_manager.hh"
 #include "display_buffer.hh"
@@ -10,6 +10,7 @@
 #include "hash_map.hh"
 #include "optional.hh"
 #include "user_interface.hh"
+#include "ranges.hh"
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -38,11 +39,11 @@ enum class MessageType : uint8_t
     InfoHide,
     Draw,
     DrawStatus,
-    SetCursor,
     Refresh,
     SetOptions,
     Exit,
     Key,
+    Paste,
 };
 
 class MsgWriter
@@ -183,6 +184,9 @@ private:
         }
     };
 
+    template<typename T>
+    struct Reader<ArrayView<T>> : Reader<Vector<std::remove_cv_t<T>, MemoryDomain::Undefined>> {};
+
     template<typename Key, typename Value, MemoryDomain domain>
     struct Reader<HashMap<Key, Value, domain>> {
         static HashMap<Key, Value, domain> read(MsgReader& reader)
@@ -256,7 +260,7 @@ public:
     }
 
     template<typename T>
-    T read()
+    auto read()
     {
         return Reader<T>::read(*this);
     }
@@ -301,7 +305,7 @@ private:
         m_write_pos += res;
 
         if (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-            cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
+            cmsg and cmsg->cmsg_level == SOL_SOCKET and cmsg->cmsg_type == SCM_RIGHTS and cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
         {
             m_ancillary_fd.map(close);
             memcpy(&m_ancillary_fd.emplace(), CMSG_DATA(cmsg), sizeof(int));
@@ -394,14 +398,17 @@ public:
     void info_hide() override;
 
     void draw(const DisplayBuffer& display_buffer,
+              DisplayCoord cursor_pos,
               const Face& default_face,
-              const Face& padding_face) override;
+              const Face& padding_face,
+              ColumnCount widget_columns) override;
 
-    void draw_status(const DisplayLine& status_line,
+    void draw_status(const DisplayLine& prompt,
+                     const DisplayLine& content,
+                     const ColumnCount cursor_pos,
                      const DisplayLine& mode_line,
-                     const Face& default_face) override;
-
-    void set_cursor(CursorMode mode, DisplayCoord coord) override;
+                     const Face& default_face,
+                     StatusStyle style) override;
 
     void refresh(bool force) override;
 
@@ -409,6 +416,9 @@ public:
 
     void set_on_key(OnKeyCallback callback) override
     { m_on_key = std::move(callback); }
+
+    void set_on_paste(OnPasteCallback callback) override
+    { m_on_paste = std::move(callback); }
 
     void set_ui_options(const Options& options) override;
 
@@ -427,6 +437,7 @@ private:
     MsgReader     m_reader;
     DisplayCoord  m_dimensions;
     OnKeyCallback m_on_key;
+    OnPasteCallback m_on_paste;
     RemoteBuffer  m_send_buffer;
 };
 
@@ -476,17 +487,25 @@ RemoteUI::RemoteUI(int socket, DisplayCoord dimensions)
                   if (not m_reader.ready())
                       continue;
 
-                   if (m_reader.type() != MessageType::Key)
+                   if (m_reader.type() == MessageType::Key)
+                   {
+                       auto key = m_reader.read<Key>();
+                       m_reader.reset();
+                       if (key.modifiers == Key::Modifiers::Resize)
+                           m_dimensions = key.coord();
+                       m_on_key(key);
+                   }
+                   else if (m_reader.type() == MessageType::Paste)
+                   {
+                       auto content = m_reader.read<String>();
+                       m_reader.reset();
+                       m_on_paste(content);
+                   }
+                   else
                    {
                        m_socket_watcher.close_fd();
                        return;
                    }
-
-                   auto key = m_reader.read<Key>();
-                   m_reader.reset();
-                   if (key.modifiers == Key::Modifiers::Resize)
-                       m_dimensions = key.coord();
-                   m_on_key(key);
               }
           }
           catch (const disconnected& err)
@@ -546,22 +565,22 @@ void RemoteUI::info_hide()
 }
 
 void RemoteUI::draw(const DisplayBuffer& display_buffer,
+                    DisplayCoord cursor_pos,
                     const Face& default_face,
-                    const Face& padding_face)
+                    const Face& padding_face,
+                    ColumnCount widget_columns)
 {
-    send_message(MessageType::Draw, display_buffer, default_face, padding_face);
+    send_message(MessageType::Draw, display_buffer, cursor_pos, default_face, padding_face, widget_columns);
 }
 
-void RemoteUI::draw_status(const DisplayLine& status_line,
+void RemoteUI::draw_status(const DisplayLine& prompt,
+                           const DisplayLine& content,
+                           const ColumnCount cursor_pos,
                            const DisplayLine& mode_line,
-                           const Face& default_face)
+                           const Face& default_face,
+                           StatusStyle style)
 {
-    send_message(MessageType::DrawStatus, status_line, mode_line, default_face);
-}
-
-void RemoteUI::set_cursor(CursorMode mode, DisplayCoord coord)
-{
-    send_message(MessageType::SetCursor, mode, coord);
+    send_message(MessageType::DrawStatus, prompt, content, cursor_pos, mode_line, default_face, style);
 }
 
 void RemoteUI::refresh(bool force)
@@ -593,7 +612,7 @@ const String& session_directory()
         StringView xdg_runtime_dir = getenv("XDG_RUNTIME_DIR");
         if (not xdg_runtime_dir.empty())
         {
-            if (struct stat st; stat(xdg_runtime_dir.zstr(), &st) == 0 && st.st_uid == geteuid())
+            if (struct stat st; stat(xdg_runtime_dir.zstr(), &st) == 0 and st.st_uid == geteuid())
                 return format("{}/kakoune", xdg_runtime_dir);
             else
                 write_to_debug_buffer("XDG_RUNTIME_DIR does not exist or not owned by current user, using tmpdir");
@@ -603,11 +622,14 @@ const String& session_directory()
     return session_dir;
 }
 
-String session_path(StringView session)
+String session_path(StringView session, bool assume_valid)
 {
-    if (contains(session, '/'))
-        throw runtime_error{"session names cannot have slashes"};
-    return format("{}/{}", session_directory(), session);
+    if (not assume_valid and not all_of(session, is_identifier))
+        throw runtime_error{format("invalid session name: '{}'", session)};
+    String path = format("{}/{}", session_directory(), session);
+    if (not assume_valid and path.length() + 1 > sizeof sockaddr_un{}.sun_path)
+        throw runtime_error{format("socket path too long: '{}'", path)};
+    return path;
 }
 
 static sockaddr_un session_addr(StringView session)
@@ -631,12 +653,12 @@ static int connect_to(StringView session)
 bool check_session(StringView session)
 {
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-    auto close_sock = on_scope_end([sock]{ close(sock); });
+    auto close_sock = OnScopeEnd([sock]{ close(sock); });
     sockaddr_un addr = session_addr(session);
     return connect(sock, (sockaddr*)&addr, sizeof(addr.sun_path)) != -1;
 }
 
-RemoteClient::RemoteClient(StringView session, StringView name, std::unique_ptr<UserInterface>&& ui,
+RemoteClient::RemoteClient(StringView session, StringView name, UniquePtr<UserInterface>&& ui,
                            int pid, const EnvVarMap& env_vars, StringView init_command,
                            Optional<BufferCoord> init_coord, Optional<int> stdin_fd)
     : m_ui(std::move(ui))
@@ -654,12 +676,28 @@ RemoteClient::RemoteClient(StringView session, StringView name, std::unique_ptr<
         msg.write(key);
         m_socket_watcher->events() |= FdEvents::Write;
      });
+    m_ui->set_on_paste([this](StringView content){
+        MsgWriter msg(m_send_buffer, MessageType::Paste);
+        msg.write(content);
+        m_socket_watcher->events() |= FdEvents::Write;
+     });
 
     m_socket_watcher.reset(new FDWatcher{sock, FdEvents::Read | FdEvents::Write, EventMode::Urgent,
                            [this, reader = MsgReader{}](FDWatcher& watcher, FdEvents events, EventMode) mutable {
         const int sock = watcher.fd();
         if (events & FdEvents::Write and send_data(sock, m_send_buffer))
             watcher.events() &= ~FdEvents::Write;
+
+        auto exec = [&]<typename ...Args>(void (UserInterface::*method)(Args...)) {
+            struct Impl // Use a constructor to ensure left-to-right parameter evaluation
+            {
+                Impl(UserInterface& ui, void (UserInterface::*method)(Args...), Args... args)
+                {
+                    (ui.*method)(std::forward<Args>(args)...);
+                }
+            };
+            Impl{*m_ui, method, reader.read<std::remove_cvref_t<Args>>()...};
+        };
 
         while (events & FdEvents::Read and
                not reader.ready() and fd_readable(sock))
@@ -669,66 +707,35 @@ RemoteClient::RemoteClient(StringView session, StringView name, std::unique_ptr<
             if (not reader.ready())
                 continue;
 
-            auto clear_reader = on_scope_end([&reader] { reader.reset(); });
+            auto clear_reader = OnScopeEnd([&reader] { reader.reset(); });
             switch (reader.type())
             {
             case MessageType::MenuShow:
-            {
-                auto choices = reader.read<Vector<DisplayLine>>();
-                auto anchor = reader.read<DisplayCoord>();
-                auto fg = reader.read<Face>();
-                auto bg = reader.read<Face>();
-                auto style = reader.read<MenuStyle>();
-                m_ui->menu_show(choices, anchor, fg, bg, style);
+                exec(&UserInterface::menu_show);
                 break;
-            }
             case MessageType::MenuSelect:
-                m_ui->menu_select(reader.read<int>());
+                exec(&UserInterface::menu_select);
                 break;
             case MessageType::MenuHide:
-                m_ui->menu_hide();
+                exec(&UserInterface::menu_hide);
                 break;
             case MessageType::InfoShow:
-            {
-                auto title = reader.read<DisplayLine>();
-                auto content = reader.read<DisplayLineList>();
-                auto anchor = reader.read<DisplayCoord>();
-                auto face = reader.read<Face>();
-                auto style = reader.read<InfoStyle>();
-                m_ui->info_show(title, content, anchor, face, style);
+                exec(&UserInterface::info_show);
                 break;
-            }
             case MessageType::InfoHide:
-                m_ui->info_hide();
+                exec(&UserInterface::info_hide);
                 break;
             case MessageType::Draw:
-            {
-                auto display_buffer = reader.read<DisplayBuffer>();
-                auto default_face = reader.read<Face>();
-                auto padding_face = reader.read<Face>();
-                m_ui->draw(display_buffer, default_face, padding_face);
+                exec(&UserInterface::draw);
                 break;
-            }
             case MessageType::DrawStatus:
-            {
-                auto status_line = reader.read<DisplayLine>();
-                auto mode_line = reader.read<DisplayLine>();
-                auto default_face = reader.read<Face>();
-                m_ui->draw_status(status_line, mode_line, default_face);
+                exec(&UserInterface::draw_status);
                 break;
-            }
-            case MessageType::SetCursor:
-            {
-                auto mode = reader.read<CursorMode>();
-                auto coord = reader.read<DisplayCoord>();
-                m_ui->set_cursor(mode, coord);
-                break;
-            }
             case MessageType::Refresh:
-                m_ui->refresh(reader.read<bool>());
+                exec(&UserInterface::refresh);
                 break;
             case MessageType::SetOptions:
-                m_ui->set_ui_options(reader.read<HashMap<String, String, MemoryDomain::Options>>());
+                exec(&UserInterface::set_ui_options);
                 break;
             case MessageType::Exit:
                 m_exit_status = reader.read<int>();
@@ -749,7 +756,7 @@ bool RemoteClient::is_ui_ok() const
 void send_command(StringView session, StringView command)
 {
     int sock = connect_to(session);
-    auto close_sock = on_scope_end([sock]{ close(sock); });
+    auto close_sock = OnScopeEnd([sock]{ close(sock); });
     RemoteBuffer buffer;
     {
         MsgWriter msg{buffer, MessageType::Command};
@@ -769,7 +776,7 @@ class Server::Accepter
 {
 public:
     Accepter(int socket)
-        : m_socket_watcher(socket, FdEvents::Read, EventMode::Urgent,
+        : m_socket_watcher(socket, FdEvents::Read, EventMode::Normal,
                            [this](FDWatcher&, FdEvents, EventMode mode) {
                                handle_available_input(mode);
                            })
@@ -799,12 +806,12 @@ private:
                 auto env_vars = m_reader.read<HashMap<String, String, MemoryDomain::EnvVars>>();
 
                 if (auto stdin_fd = m_reader.ancillary_fd())
-                    create_fifo_buffer(generate_buffer_name("*stdin-{}*"), *stdin_fd, Buffer::Flags::None);
-
+                    create_fifo_buffer(generate_buffer_name("*stdin-{}*"), *stdin_fd, Buffer::Flags::None,
+                                       AutoScroll::NotInitially);
                 auto* ui = new RemoteUI{sock, dimensions};
                 ClientManager::instance().create_client(
-                    std::unique_ptr<UserInterface>(ui), pid, std::move(name),
-                    std::move(env_vars), init_cmds, init_coord,
+                    UniquePtr<UserInterface>(ui), pid, std::move(name),
+                    std::move(env_vars), init_cmds, {}, init_coord,
                     [ui](int status) { ui->exit(status); });
 
                 Server::instance().remove_accepter(this);
@@ -848,9 +855,6 @@ private:
 Server::Server(String session_name, bool is_daemon)
     : m_session{std::move(session_name)}, m_is_daemon{is_daemon}
 {
-    if (not all_of(m_session, is_identifier))
-        throw runtime_error{format("invalid session name: '{}'", session_name)};
-
     int listen_sock = socket(AF_UNIX, SOCK_STREAM, 0);
     fcntl(listen_sock, F_SETFD, FD_CLOEXEC);
     sockaddr_un addr = session_addr(m_session);
@@ -859,7 +863,7 @@ Server::Server(String session_name, bool is_daemon)
 
     // Do not give any access to the socket to other users by default
     auto old_mask = umask(0077);
-    auto restore_mask = on_scope_end([old_mask]() { umask(old_mask); });
+    auto restore_mask = OnScopeEnd([old_mask]() { umask(old_mask); });
 
     if (bind(listen_sock, (sockaddr*) &addr, sizeof(sockaddr_un)) == -1)
        throw runtime_error(format("unable to bind listen socket '{}': {}",
@@ -885,10 +889,7 @@ Server::Server(String session_name, bool is_daemon)
 
 bool Server::rename_session(StringView name)
 {
-    if (not all_of(name, is_identifier))
-        throw runtime_error{format("invalid session name: '{}'", name)};
-
-    String old_socket_file = session_path(m_session);
+    String old_socket_file = session_path(m_session, true);
     String new_socket_file = session_path(name);
 
     if (file_exists(new_socket_file))
@@ -905,7 +906,7 @@ void Server::close_session(bool do_unlink)
 {
     if (do_unlink)
     {
-        String socket_file = session_path(m_session);
+        String socket_file = session_path(m_session, true);
         unlink(socket_file.c_str());
     }
     m_listener->close_fd();

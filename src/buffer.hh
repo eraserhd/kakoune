@@ -3,10 +3,12 @@
 
 #include "clock.hh"
 #include "coord.hh"
-#include "constexpr_utils.hh"
+#include "array.hh"
 #include "enum.hh"
 #include "file.hh"
+#include "flags.hh"
 #include "optional.hh"
+#include "option.hh"
 #include "range.hh"
 #include "safe_ptr.hh"
 #include "scope.hh"
@@ -19,6 +21,8 @@
 
 namespace Kakoune
 {
+
+enum class Hook;
 
 enum class EolFormat
 {
@@ -48,9 +52,23 @@ constexpr auto enum_desc(Meta::Type<ByteOrderMark>)
     });
 }
 
-class Buffer;
+enum class FinalEol
+{
+    Present,
+    Missing,
+    IfNotEmpty,
+};
 
-constexpr timespec InvalidTime = { -1, -1 };
+constexpr auto enum_desc(Meta::Type<FinalEol>)
+{
+    return make_array<EnumDesc<FinalEol>>({
+        { FinalEol::Present, "present" },
+        { FinalEol::Missing, "missing" },
+        { FinalEol::IfNotEmpty, "ifnotempty" },
+    });
+}
+
+class Buffer;
 
 // A BufferIterator permits to iterate over the characters of a buffer
 class BufferIterator
@@ -64,16 +82,19 @@ public:
     // costly, so this is not strictly random access
     using iterator_category = std::bidirectional_iterator_tag;
 
-    BufferIterator() noexcept : m_buffer{nullptr}, m_line{} {}
+    BufferIterator() = default;
     BufferIterator(const Buffer& buffer, BufferCoord coord) noexcept;
+    BufferIterator(const StringDataPtr* lines, LineCount line_count, BufferCoord coord) noexcept;
 
     bool operator== (const BufferIterator& iterator) const noexcept;
-    std::strong_ordering operator<=>(const BufferIterator& iterator) const noexcept;
+    auto operator<=>(const BufferIterator& iterator) const noexcept;
     bool operator== (const BufferCoord& coord) const noexcept;
 
     const char& operator* () const noexcept;
     const char& operator[](size_t n) const noexcept;
     size_t operator- (const BufferIterator& iterator) const;
+
+    explicit operator bool() const { return m_lines; }
 
     BufferIterator operator+ (ByteCount size) const;
     BufferIterator operator- (ByteCount size) const;
@@ -92,9 +113,10 @@ public:
     using Sentinel = BufferCoord;
 
 private:
-    SafePtr<const Buffer> m_buffer;
+    const StringDataPtr* m_lines;
+    [[no_unique_address]] StringView m_line;
+    [[no_unique_address]] LineCount m_line_count;
     BufferCoord m_coord;
-    StringView m_line;
 };
 
 using BufferLines = Vector<StringDataPtr, MemoryDomain::BufferContent>;
@@ -105,7 +127,7 @@ using BufferRange = Range<BufferCoord>;
 // The Buffer class permits to read and mutate this file
 // representation. It also manage modifications undo/redo and
 // provides tools to deal with the line/column nature of text.
-class Buffer final : public SafeCountable, public Scope, private OptionManagerWatcher
+class Buffer final : public SafeCountable, public Scope, private OptionWatcher
 {
 public:
     enum class Flags
@@ -118,14 +140,18 @@ public:
         NoHooks  = 1 << 4,
         Debug    = 1 << 5,
         ReadOnly = 1 << 6,
+        NoBufSetOption = 1 << 7,
+        Locked = 1 << 8,
     };
     friend constexpr bool with_bit_ops(Meta::Type<Flags>) { return true; }
+    friend class BufferIterator;
 
     enum class HistoryId : size_t { First = 0, Invalid = (size_t)-1 };
 
     Buffer(String name, Flags flags, BufferLines lines,
            ByteOrderMark bom = ByteOrderMark::None,
            EolFormat eolformat = EolFormat::Lf,
+           FinalEol = FinalEol::Present,
            FsStatus fs_status = {InvalidTime, {}, {}});
     Buffer(const Buffer&) = delete;
     Buffer& operator= (const Buffer&) = delete;
@@ -155,9 +181,12 @@ public:
     String         string(BufferCoord begin, BufferCoord end) const;
     StringView     substr(BufferCoord begin, BufferCoord end) const;
 
+    static BufferCoord advance(ArrayView<const StringDataPtr> lines, BufferCoord coord, ByteCount count);
+    static ByteCount   distance(ArrayView<const StringDataPtr> lines, BufferCoord begin, BufferCoord end);
+
     const char&    byte_at(BufferCoord c) const;
-    ByteCount      distance(BufferCoord begin, BufferCoord end) const;
-    BufferCoord    advance(BufferCoord coord, ByteCount count) const;
+    ByteCount      distance(BufferCoord begin, BufferCoord end) const { return distance(m_lines, begin, end); }
+    BufferCoord    advance(BufferCoord coord, ByteCount count) const { return advance(m_lines, coord, count); }
     BufferCoord    next(BufferCoord coord) const;
     BufferCoord    prev(BufferCoord coord) const;
 
@@ -188,10 +217,11 @@ public:
     // returns nearest valid coordinates from given ones
     BufferCoord clamp(BufferCoord coord) const;
 
-    BufferCoord offset_coord(BufferCoord coord, CharCount offset, ColumnCount, bool) const;
-    BufferCoordAndTarget offset_coord(BufferCoordAndTarget coord, LineCount offset, ColumnCount tabstop, bool avoid_eol) const;
+    BufferCoord offset_coord(BufferCoord coord, CharCount offset, ColumnCount) const;
+    BufferCoordAndTarget offset_coord(BufferCoordAndTarget coord, LineCount offset, ColumnCount tabstop) const;
 
-    const String& name() const { return m_name; }
+    const String& name() const { return m_flags & Flags::File ? m_filename : m_display_name; }
+    const String& filename() const { return m_filename; }
     const String& display_name() const { return m_display_name; }
 
     // returns true if the buffer is in a different state than
@@ -206,7 +236,7 @@ public:
     void run_hook_in_own_context(Hook hook, StringView param,
                                  String client_name = {});
 
-    void reload(BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FsStatus status);
+    void reload(BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol, FsStatus status);
 
     void check_invariant() const;
 
@@ -216,6 +246,10 @@ public:
         Type type;
         BufferCoord begin;
         BufferCoord end;
+
+        #ifdef KAK_DEBUG
+        bool operator==(const Change&) const = default;
+        #endif
     };
     ConstArrayView<Change> changes_since(size_t timestamp) const;
 
@@ -282,7 +316,7 @@ private:
     };
     LineList m_lines;
 
-    String m_name;
+    String m_filename;
     String m_display_name;
     Flags  m_flags;
 

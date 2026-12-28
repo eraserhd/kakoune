@@ -33,8 +33,8 @@ A shell command is appended to the one set in this option at runtime} \
     done
 }
 
-define-command x11-terminal -params 1.. -shell-completion -docstring '
-x11-terminal <program> [<arguments>]: create a new terminal as an X11 window
+define-command x11-terminal-window -params 1.. -docstring '
+x11-terminal-window <program> [<arguments>]: create a new terminal as an X11 window
 The program passed as argument will be executed in the new terminal' \
 %{
     evaluate-commands -save-regs 'a' %{
@@ -44,12 +44,16 @@ The program passed as argument will be executed in the new terminal' \
                 echo "fail 'termcmd option is not set'"
                 exit
             fi
-            setsid ${kak_opt_termcmd} "$kak_quoted_reg_a" < /dev/null > /dev/null 2>&1 &
+            termcmd=$kak_opt_termcmd
+            args=$kak_quoted_reg_a
+            unset kak_opt_termcmd kak_quoted_reg_a
+            setsid ${termcmd} "$args" < /dev/null > /dev/null 2>&1 &
         }
     }
 }
+complete-command x11-terminal-window shell 
 
-define-command x11-focus -params ..1 -client-completion -docstring '
+define-command x11-focus -params ..1 -docstring '
 x11-focus [<kakoune_client>]: focus a given client''s window
 If no client is passed, then the current client is used' \
 %{
@@ -62,8 +66,13 @@ If no client is passed, then the current client is used' \
         fi
     }
 }
+complete-command -menu x11-focus client 
 
 alias global focus x11-focus
-alias global terminal x11-terminal
+
+# deprecated
+define-command -hidden x11-terminal -params 1.. %{
+    x11-terminal-window %arg{@}
+}
 
 }

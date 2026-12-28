@@ -6,10 +6,10 @@
 #include "display_buffer.hh"
 #include "event_manager.hh"
 #include "face.hh"
-#include "hash_map.hh"
 #include "optional.hh"
 #include "string.hh"
 #include "user_interface.hh"
+#include "unique_ptr.hh"
 
 #include <termios.h>
 
@@ -31,12 +31,17 @@ public:
     bool is_ok() const override { return (bool)m_window; }
 
     void draw(const DisplayBuffer& display_buffer,
+              DisplayCoord cursor_pos,
               const Face& default_face,
-              const Face& padding_face) override;
+              const Face& padding_face,
+              ColumnCount widget_columns) override;
 
-    void draw_status(const DisplayLine& status_line,
+    void draw_status(const DisplayLine& prompt,
+                     const DisplayLine& content,
+                     const ColumnCount cursor_pos,
                      const DisplayLine& mode_line,
-                     const Face& default_face) override;
+                     const Face& default_face,
+                     StatusStyle style) override;
 
     void menu_show(ConstArrayView<DisplayLine> items,
                    DisplayCoord anchor, Face fg, Face bg,
@@ -49,12 +54,11 @@ public:
                    InfoStyle style) override;
     void info_hide() override;
 
-    void set_cursor(CursorMode mode, DisplayCoord coord) override;
-
     void refresh(bool force) override;
 
     DisplayCoord dimensions() override;
     void set_on_key(OnKeyCallback callback) override;
+    void set_on_paste(OnPasteCallback callback) override;
     void set_ui_options(const Options& options) override;
 
     static void setup_terminal();
@@ -84,7 +88,7 @@ private:
         explicit operator bool() const { return (bool)lines; }
 
         struct Line;
-        std::unique_ptr<Line[]> lines;
+        UniquePtr<Line[]> lines;
     };
 
     struct Screen : Window
@@ -92,7 +96,7 @@ private:
         void output(bool force, bool synchronized, Writer& writer);
         void set_face(const Face& face, Writer& writer);
 
-        std::unique_ptr<size_t[]> hashes;
+        UniquePtr<size_t[]> hashes;
         Face m_active_face;
     };
 
@@ -129,14 +133,12 @@ private:
         InfoStyle style;
     } m_info;
 
-    struct Cursor
-    {
-        CursorMode mode;
-        DisplayCoord coord;
-    } m_cursor;
+    DisplayCoord m_cursor_pos;
 
     FDWatcher m_stdin_watcher;
     OnKeyCallback m_on_key;
+    OnPasteCallback m_on_paste;
+    Optional<String> m_paste_buffer;
 
     bool m_status_on_top = false;
     ConstArrayView<StringView> m_assistant;
@@ -151,9 +153,11 @@ private:
     int m_shift_function_key = default_shift_function_key;
 
     bool m_set_title = true;
+    Optional<String> m_title;
 
     struct Synchronized
     {
+        bool queried : 1;
         bool supported : 1;
         bool set : 1;
         bool requested : 1;
@@ -163,6 +167,7 @@ private:
 
     Codepoint m_padding_char = '~';
     bool m_padding_fill = false;
+    bool m_cursor_native = false;
 
     bool m_dirty = false;
 
@@ -170,6 +175,9 @@ private:
     void set_resize_pending();
 
     ColumnCount m_status_len = 0;
+    ColumnCount m_status_pos = 0;
+    ColumnCount m_status_cursor_pos = 0;
+    ColumnCount m_info_max_width = 0;
 };
 
 }

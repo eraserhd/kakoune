@@ -16,7 +16,7 @@ hook global BufSetOption filetype=asciidoc %{
     set-option buffer comment_block_end '////'
 }
 
-hook global BufSetOption filetype=(c|cpp|dart|gluon|go|java|javascript|objc|php|rust|sass|scala|scss|swift|typescript) %{
+hook global BufSetOption filetype=(c|cpp|dart|gluon|go|hjson|java|javascript|json5|kdl|objc|odin|php|pony|protobuf|ron|rust|sass|scala|scss|swift|typescript|typst|vala|groovy) %{
     set-option buffer comment_line '//'
     set-option buffer comment_block_begin '/*'
     set-option buffer comment_block_end '*/'
@@ -45,6 +45,10 @@ hook global BufSetOption filetype=coffee %{
     set-option buffer comment_block_end '###'
 }
 
+hook global BufSetOption filetype=(capnp|conf|hyprlang|ssh) %{
+    set-option buffer comment_line '#'
+}
+
 hook global BufSetOption filetype=css %{
     set-option buffer comment_line ''
     set-option buffer comment_block_begin '/*'
@@ -71,7 +75,12 @@ hook global BufSetOption filetype=(html|xml) %{
     set-option buffer comment_block_end '-->'
 }
 
-hook global BufSetOption filetype=(latex|mercury) %{
+hook global BufSetOption filetype=julia %{
+    set-option buffer comment_block_begin '#='
+    set-option buffer comment_block_end '=#'
+}
+
+hook global BufSetOption filetype=(erlang|latex|mercury) %{
     set-option buffer comment_line '%'
 }
 
@@ -97,6 +106,11 @@ hook global BufSetOption filetype=markdown %{
     set-option buffer comment_block_end '"'
 }
 
+hook global BufSetOption filetype=nix %{
+    set-option buffer comment_block_begin '/*'
+    set-option buffer comment_block_end '*/'
+}
+
 hook global BufSetOption filetype=(ocaml|coq) %{
     set-option buffer comment_line ''
     set-option buffer comment_block_begin '(* '
@@ -114,7 +128,7 @@ hook global BufSetOption filetype=perl %{
     set-option buffer comment_block_end ']'
 }
 
-hook global BufSetOption filetype=(pug|zig|cue) %{
+hook global BufSetOption filetype=(pug|zig|cue|hare|gleam) %{
     set-option buffer comment_line '//'
 }
 
@@ -138,6 +152,12 @@ hook global BufSetOption filetype=ruby %{
     set-option buffer comment_block_end '^=end'
 }
 
+hook global BufSetOption filetype=sql %{
+    set-option buffer comment_line '--'
+    set-option buffer comment_block_begin '/*'
+    set-option buffer comment_block_end '*/'
+}
+
 define-command comment-block -docstring '(un)comment selections using block comments' %{
     evaluate-commands %sh{
         if [ -z "${kak_opt_comment_block_begin}" ] || [ -z "${kak_opt_comment_block_end}" ]; then
@@ -158,7 +178,7 @@ define-command comment-block -docstring '(un)comment selections using block comm
         } catch %{
             # Comment the selection
             set-register '"' "%opt{comment_block_begin}"
-            execute-keys P
+            execute-keys -draft P
             set-register '"' "%opt{comment_block_end}"
             execute-keys p
         }

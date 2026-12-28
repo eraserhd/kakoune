@@ -6,8 +6,9 @@
 #include "file.hh"
 #include "keys.hh"
 #include "ranges.hh"
-#include "string_utils.hh"
+#include "format.hh"
 #include "diff.hh"
+#include "string_utils.hh"
 
 #include <algorithm>
 
@@ -29,8 +30,8 @@ static String fix_atom_text(StringView str)
     auto pos = str.begin();
     for (auto it = str.begin(), end = str.end(); it != end; ++it)
     {
-        char c = *it;
-        if (c >= 0 and c <= 0x1F)
+        unsigned char c = *it;
+        if (c <= 0x1F)
         {
             res += StringView{pos, it};
             res += String{Codepoint{(uint32_t)(0x2400 + c)}};
@@ -67,8 +68,7 @@ struct TerminalUI::Window::Line
             text.resize(it - text.begin(), 0);
         }
 
-        friend bool operator==(const Atom& lhs, const Atom& rhs) { return lhs.text == rhs.text and lhs.skip == rhs.skip and lhs.face == rhs.face; }
-        friend bool operator!=(const Atom& lhs, const Atom& rhs) { return not (lhs == rhs); }
+        friend bool operator==(const Atom& lhs, const Atom& rhs) = default;
         friend size_t hash_value(const Atom& atom) { return hash_values(atom.text, atom.skip, atom.face); }
     };
 
@@ -207,7 +207,7 @@ void TerminalUI::Window::draw(DisplayCoord pos,
         lines[(int)pos.line].append({}, size.column - pos.column, default_face);
 }
 
-struct Writer : BufferedWriter<>
+struct Writer : BufferedWriter<true>
 {
     using Writer::BufferedWriter::BufferedWriter;
     ~Writer() noexcept(false) = default;
@@ -224,7 +224,7 @@ void TerminalUI::Screen::set_face(const Face& face, Writer& writer)
     static constexpr int fg_table[]{ 39, 30, 31, 32, 33, 34, 35, 36, 37, 90, 91, 92, 93, 94, 95, 96, 97 };
     static constexpr int bg_table[]{ 49, 40, 41, 42, 43, 44, 45, 46, 47, 100, 101, 102, 103, 104, 105, 106, 107 };
     static constexpr int ul_table[]{ 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-    static constexpr const char* attr_table[]{ "0", "4", "4:3", "7", "5", "1", "2", "3", "9" };
+    static constexpr const char* attr_table[]{ "0", "4", "4:3", "21", "7", "5", "1", "2", "3", "9" };
 
     auto set_color = [&](bool fg, const Color& color, bool join) {
         if (join)
@@ -247,7 +247,7 @@ void TerminalUI::Screen::set_face(const Face& face, Writer& writer)
             if (face.attributes & (Attribute)(1 << i))
                 format_with(writer, ";{}", attr_table[i]);
         }
-        m_active_face.fg = m_active_face.bg = Color::Default;
+        m_active_face.fg = m_active_face.bg = m_active_face.underline = Color::Default;
         join = true;
     }
     if (m_active_face.fg != face.fg)
@@ -377,7 +377,7 @@ void TerminalUI::Screen::output(bool force, bool synchronized, Writer& writer)
     {
         for (int line = 0; line < (int)size.line; ++line)
         {
-            auto hash = hash_line(lines[line]); 
+            auto hash = hash_line(lines[line]);
             if (hash == hashes[line])
                 continue;
             hashes[line] = hash;
@@ -428,7 +428,7 @@ static constexpr StringView assistant_dilbert[] =
 template<typename T> T sq(T x) { return x * x; }
 
 static sig_atomic_t resize_pending = 0;
-static sig_atomic_t stdin_closed = 0;
+static sig_atomic_t terminal_hungup = 0;
 
 template<sig_atomic_t* signal_flag>
 static void signal_handler(int)
@@ -438,7 +438,7 @@ static void signal_handler(int)
 }
 
 TerminalUI::TerminalUI()
-    : m_cursor{CursorMode::Buffer, {}},
+    : m_cursor_pos{},
       m_stdin_watcher{STDIN_FILENO, FdEvents::Read, EventMode::Urgent,
                       [this](FDWatcher&, FdEvents, EventMode) {
         if (not m_on_key)
@@ -446,9 +446,9 @@ TerminalUI::TerminalUI()
 
         while (auto key = get_next_key())
         {
-            if (key == ctrl('z'))
+            if (*key == ctrl('z'))
                 kill(0, SIGTSTP); // We suspend at this line
-            else
+            else if (*key != Key::Invalid)
                 m_on_key(*key);
         }
       }},
@@ -464,7 +464,7 @@ TerminalUI::TerminalUI()
     enable_mouse(true);
 
     set_signal_handler(SIGWINCH, &signal_handler<&resize_pending>);
-    set_signal_handler(SIGHUP, &signal_handler<&stdin_closed>);
+    set_signal_handler(SIGHUP, &signal_handler<&terminal_hungup>);
     set_signal_handler(SIGTSTP, [](int){ TerminalUI::instance().suspend(); });
 
     check_resize(true);
@@ -473,16 +473,21 @@ TerminalUI::TerminalUI()
 
 TerminalUI::~TerminalUI()
 {
-    enable_mouse(false);
-    restore_terminal();
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &m_original_termios);
+    if (not terminal_hungup) {
+        enable_mouse(false);
+        restore_terminal();
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &m_original_termios);
+    }
     set_signal_handler(SIGWINCH, SIG_DFL);
-    set_signal_handler(SIGHUP, SIG_DFL);
+    set_signal_handler(SIGHUP, SIG_IGN);
     set_signal_handler(SIGTSTP, SIG_DFL);
 }
 
 void TerminalUI::suspend()
 {
+    if (m_on_key)
+        m_on_key(Key::FocusOut);
+
     bool mouse_enabled = m_mouse_enabled;
     enable_mouse(false);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &m_original_termios);
@@ -505,6 +510,9 @@ void TerminalUI::suspend()
     enable_mouse(mouse_enabled);
 
     refresh(true);
+
+    if (m_on_key)
+        m_on_key(Key::FocusIn);
 }
 
 void TerminalUI::set_raw_mode() const
@@ -536,15 +544,10 @@ void TerminalUI::redraw(bool force)
     auto set_cursor_pos = [&](DisplayCoord c) {
         format_with(writer, "\033[{};{}H", (int)c.line + 1, (int)c.column + 1);
     };
-    if (m_cursor.mode == CursorMode::Prompt)
-        set_cursor_pos({m_status_on_top ? 0 : m_dimensions.line, m_cursor.coord.column});
+    if (m_status_cursor_pos > 0)
+        set_cursor_pos({m_status_on_top ? 0 : m_dimensions.line, m_status_cursor_pos});
     else
-        set_cursor_pos(m_cursor.coord + content_line_offset());
-}
-
-void TerminalUI::set_cursor(CursorMode mode, DisplayCoord coord)
-{
-    m_cursor = Cursor{mode, coord};
+        set_cursor_pos(m_cursor_pos + content_line_offset());
 }
 
 void TerminalUI::refresh(bool force)
@@ -557,8 +560,10 @@ void TerminalUI::refresh(bool force)
 static const DisplayLine empty_line = { String(" "), {} };
 
 void TerminalUI::draw(const DisplayBuffer& display_buffer,
+                      DisplayCoord cursor_pos,
                       const Face& default_face,
-                      const Face& padding_face)
+                      const Face& padding_face,
+                      ColumnCount)
 {
     check_resize();
 
@@ -575,18 +580,35 @@ void TerminalUI::draw(const DisplayBuffer& display_buffer,
     while (line_index < dim.line + line_offset)
         m_window.draw(line_index++, padding, face);
 
+    m_cursor_pos = cursor_pos;
+
     m_dirty = true;
 }
 
-void TerminalUI::draw_status(const DisplayLine& status_line,
+void TerminalUI::draw_status(const DisplayLine& prompt,
+                             const DisplayLine& content,
+                             const ColumnCount cursor_pos,
                              const DisplayLine& mode_line,
-                             const Face& default_face)
+                             const Face& default_face,
+                             StatusStyle)
 {
     const LineCount status_line_pos = m_status_on_top ? 0 : m_dimensions.line;
-    m_window.draw(status_line_pos, status_line.atoms(), default_face);
+
+    auto status_width = m_dimensions.column - prompt.length();
+    if (cursor_pos < m_status_pos)
+        m_status_pos = cursor_pos;
+    if (cursor_pos >= m_status_pos + status_width)
+        m_status_pos = cursor_pos + 1 - status_width;
+
+    m_status_cursor_pos = cursor_pos >= 0 ? prompt.length() + cursor_pos : -1;
+
+    auto trimmed_content = content;
+    trimmed_content.trim(m_status_pos, status_width);
+    m_window.draw(status_line_pos, prompt.atoms(), default_face);
+    m_window.draw(DisplayCoord{status_line_pos, prompt.length()}, trimmed_content.atoms(), default_face);
 
     const auto mode_len = mode_line.length();
-    m_status_len = status_line.length();
+    m_status_len = prompt.length() + trimmed_content.length();
     const auto remaining = m_dimensions.column - m_status_len;
     if (mode_len < remaining)
     {
@@ -607,16 +629,20 @@ void TerminalUI::draw_status(const DisplayLine& status_line,
     if (m_set_title)
     {
         Writer writer{STDOUT_FILENO};
-        constexpr char suffix[] = " - Kakoune\007";
         writer.write("\033]2;");
-        // Fill title escape sequence buffer, removing non ascii characters
-        for (auto& atom : mode_line)
-        {
-            const auto str = atom.content();
+        auto write_escaped = [&](StringView str) {
             for (auto it = str.begin(), end = str.end(); it != end; utf8::to_next(it, end))
                 writer.write((*it >= 0x20 and *it <= 0x7e) ? *it : '?');
+        };
+        if (not m_title)
+        {
+            for (auto& atom : mode_line)
+                write_escaped(atom.content());
+            writer.write(" - Kakoune");
         }
-        writer.write(suffix);
+        else
+            write_escaped(*m_title);
+        writer.write("\007");
     }
 
     m_dirty = true;
@@ -632,7 +658,7 @@ void TerminalUI::check_resize(bool force)
     const int fd = open("/dev/tty", O_RDWR);
     if (fd < 0)
         return;
-    auto close_fd = on_scope_end([fd]{ ::close(fd); });
+    auto close_fd = OnScopeEnd([fd]{ ::close(fd); });
 
     DisplayCoord terminal_size{24_line, 80_col};
     if (winsize ws; ioctl(fd, TIOCGWINSZ, &ws) == 0 and ws.ws_row > 0 and ws.ws_col > 0)
@@ -665,10 +691,10 @@ void TerminalUI::check_resize(bool force)
 
 Optional<Key> TerminalUI::get_next_key()
 {
-    if (stdin_closed)
+    if (terminal_hungup)
     {
         set_signal_handler(SIGWINCH, SIG_DFL);
-        set_signal_handler(SIGHUP, SIG_DFL);
+        set_signal_handler(SIGHUP, SIG_IGN);
         if (m_window)
             m_window.destroy();
         m_stdin_watcher.disable();
@@ -690,7 +716,7 @@ Optional<Key> TerminalUI::get_next_key()
         if (unsigned char c = 0; read(STDIN_FILENO, &c, 1) == 1)
             return c;
 
-        stdin_closed = 1;
+        terminal_hungup = 1;
         return {};
     };
 
@@ -701,7 +727,7 @@ Optional<Key> TerminalUI::get_next_key()
     static constexpr auto control = [](char c) { return c & 037; };
 
     auto convert = [this](Codepoint c) -> Codepoint {
-        if (c == control('m') or c == control('j'))
+        if (c == control('m'))
             return Key::Return;
         if (c == control('i'))
             return Key::Tab;
@@ -743,7 +769,7 @@ Optional<Key> TerminalUI::get_next_key()
        return Key{utf8::codepoint(CharIterator{c}, Sentinel{})};
     };
 
-    auto parse_mask = [](int mask) {
+    static auto parse_mask = [](int mask) {
         Key::Modifiers mod = Key::Modifiers::None;
         if (mask & 1)
             mod |= Key::Modifiers::Shift;
@@ -754,7 +780,7 @@ Optional<Key> TerminalUI::get_next_key()
         return mod;
     };
 
-    auto parse_csi = [this, &convert, &parse_mask]() -> Optional<Key> {
+    auto parse_csi = [this, &convert]() -> Optional<Key> {
         auto next_char = [] { return get_char().value_or((unsigned char)0xff); };
         int params[16][4] = {};
         auto c = next_char();
@@ -764,11 +790,11 @@ Optional<Key> TerminalUI::get_next_key()
             private_mode = c;
             c = next_char();
         }
-        for (int count = 0, subcount = 0; count < 16 and c >= 0x30 && c <= 0x3f; c = next_char())
+        for (int count = 0, subcount = 0; count < 16 and c >= 0x30 and c <= 0x3f; c = next_char())
         {
             if (isdigit(c))
                 params[count][subcount] = params[count][subcount] * 10 + c - '0';
-            else if (c == ':' && subcount < 3)
+            else if (c == ':' and subcount < 3)
                 ++subcount;
             else if (c == ';')
             {
@@ -796,9 +822,8 @@ Optional<Key> TerminalUI::get_next_key()
             return Key{mod | Key::to_modifier(button), coord};
         };
 
-        auto mouse_scroll = [this](Key::Modifiers mod, bool down) -> Key {
-            return {mod | Key::Modifiers::Scroll,
-                    (Codepoint)((down ? 1 : -1) * m_wheel_scroll_amount)};
+        auto mouse_scroll = [this](Key::Modifiers mod, Codepoint coord, bool down) -> Key {
+            return {mod | Key::Modifiers::Scroll | (Key::Modifiers)((down ? m_wheel_scroll_amount : -1 * m_wheel_scroll_amount) << 16), coord};
         };
 
         auto masked_key = [&](Codepoint key, Codepoint shifted_key = 0) {
@@ -819,7 +844,7 @@ Optional<Key> TerminalUI::get_next_key()
             {
                 if (params[0][0] == 2026)
                     m_synchronized.supported = (params[1][0] == 1 or params[1][0] == 2);
-                return {Key::Invalid};
+                return Key{Key::Invalid};
             }
             switch (params[0][0])
             {
@@ -857,17 +882,63 @@ Optional<Key> TerminalUI::get_next_key()
                 return masked_key(Key::F11 + params[0][0] - 23);
             case 25: case 26:
                 return Key{Key::Modifiers::Shift, Key::F3 + params[0][0] - 25}; // rxvt style
+            case 27:
+                return masked_key(convert(static_cast<Codepoint>(params[2][0])));
             case 28: case 29:
                 return Key{Key::Modifiers::Shift, Key::F5 + params[0][0] - 28}; // rxvt style
             case 31: case 32:
                 return Key{Key::Modifiers::Shift, Key::F7 + params[0][0] - 31}; // rxvt style
             case 33: case 34:
                 return Key{Key::Modifiers::Shift, Key::F9 + params[0][0] - 33}; // rxvt style
+            case 200:
+                m_paste_buffer = String{};
+                return Key{Key::Invalid};
+            case 201:
+                if (m_paste_buffer)
+                {
+                    m_on_paste(*m_paste_buffer);
+                    m_paste_buffer.reset();
+                }
+                return Key{Key::Invalid};
             }
             return {};
         case 'u':
-            return masked_key(convert(static_cast<Codepoint>(params[0][0])),
-                              convert(static_cast<Codepoint>(params[0][1])));
+        {
+            Codepoint key;
+            switch (params[0][0])
+            {
+                // Treat numpad keys the same as their non-numpad counterparts. Could add a numpad modifier here.
+                case 57399: key = '0'; break;
+                case 57400: key = '1'; break;
+                case 57401: key = '2'; break;
+                case 57402: key = '3'; break;
+                case 57403: key = '4'; break;
+                case 57404: key = '5'; break;
+                case 57405: key = '6'; break;
+                case 57406: key = '7'; break;
+                case 57407: key = '8'; break;
+                case 57408: key = '9'; break;
+                case 57409: key = '.'; break;
+                case 57410: key = '/'; break;
+                case 57411: key = '*'; break;
+                case 57412: key = '-'; break;
+                case 57413: key = '+'; break;
+                case 57414: key = Key::Return; break;
+                case 57415: key = '='; break;
+                case 57417: key = Key::Left; break;
+                case 57418: key = Key::Right; break;
+                case 57419: key = Key::Up; break;
+                case 57420: key = Key::Down; break;
+                case 57421: key = Key::PageUp; break;
+                case 57422: key = Key::PageDown; break;
+                case 57423: key = Key::Home; break;
+                case 57424: key = Key::End; break;
+                case 57425: key = Key::Insert; break;
+                case 57426: key = Key::Delete; break;
+                default: key = convert(static_cast<Codepoint>(params[0][0])); break;
+            }
+            return masked_key(key, convert(static_cast<Codepoint>(params[0][1])));
+        }
         case 'Z': return shift(Key::Tab);
         case 'I': return {Key::FocusIn};
         case 'O': return {Key::FocusOut};
@@ -891,15 +962,15 @@ Optional<Key> TerminalUI::get_next_key()
                 else if (int guess = ffs(m_mouse_state) - 1; 0 <= guess and guess < 3)
                     return mouse_button(mod, Key::MouseButton{guess}, coord, true);
                 break;
-            case 64: return mouse_scroll(mod, false);
-            case 65: return mouse_scroll(mod, true);
+            case 64: return mouse_scroll(mod, coord, false);
+            case 65: return mouse_scroll(mod, coord, true);
             }
             return Key{Key::Modifiers::MousePos, coord};
         }
         return {};
     };
 
-    auto parse_ss3 = [&parse_mask]() -> Optional<Key> {
+    static auto parse_ss3 = []() -> Optional<Key> {
         int raw_mask = 0;
         char code = '0';
         do {
@@ -944,18 +1015,34 @@ Optional<Key> TerminalUI::get_next_key()
         }
     };
 
-    if (*c != 27)
-        return parse_key(*c);
-
-    if (auto next = get_char())
+    if (*c == 27)
     {
-        if (*next == '[') // potential CSI
-            return parse_csi().value_or(alt('['));
-        if (*next == 'O') // potential SS3
-            return parse_ss3().value_or(alt('O'));
-        return alt(parse_key(*next));
+        if (auto next = get_char())
+        {
+            if (*next == '[') // potential CSI
+                return parse_csi().value_or(alt('['));
+            if (*next == 'O') // potential SS3
+                return parse_ss3().value_or(alt('O'));
+            return alt(parse_key(*next));
+        }
+        else if (not m_paste_buffer)
+            return Key{Key::Escape};
     }
-    return Key{Key::Escape};
+
+    if (m_paste_buffer)
+    {
+        auto paste_convert = [](char c) {
+            switch (c)
+            {
+                case '\r': return '\n';
+                default: return c;
+            }
+        };
+
+        m_paste_buffer->push_back(paste_convert(*c));
+        return Key{Key::Invalid};
+    }
+    return parse_key(*c);
 }
 
 template<typename T>
@@ -1072,6 +1159,9 @@ void TerminalUI::menu_show(ConstArrayView<DisplayLine> items,
     const LineCount max_height = min(height_limit(style), max(anchor.line, m_dimensions.line - anchor.line - 1));
     const LineCount height = is_search ?
         1 : (min<LineCount>(max_height, div_round_up(item_count, m_menu.columns)));
+
+    if (height == 0)
+        return;
 
     const ColumnCount maxlen = (m_menu.columns > 1 and item_count > 1) ?
         max_width / m_menu.columns - 1 : max_width;
@@ -1261,7 +1351,9 @@ void TerminalUI::info_show(const DisplayLine& title, const DisplayLineList& cont
     else if (style != InfoStyle::Modal)
         max_size.line -= m_menu.size.line;
 
-    const auto max_content_width = max_size.column - (framed ? 4 : 2) - (assisted ? m_assistant[0].column_length() : 0);
+    const auto max_content_width = (m_info_max_width > 0 ? std::min(max_size.column, m_info_max_width) : max_size.column) -
+                                   (framed ? 4 : 0) -
+                                   (assisted ? m_assistant[0].column_length() : 0);
     if (max_content_width <= 0)
         return;
 
@@ -1390,6 +1482,11 @@ void TerminalUI::set_on_key(OnKeyCallback callback)
     EventManager::instance().force_signal(0);
 }
 
+void TerminalUI::set_on_paste(OnPasteCallback callback)
+{
+    m_on_paste = std::move(callback);
+}
+
 DisplayCoord TerminalUI::dimensions()
 {
     return m_dimensions;
@@ -1416,7 +1513,7 @@ void TerminalUI::setup_terminal()
         "\033[22t"    // save the current window title
         "\033[?25l"   // hide cursor
         "\033="       // set application keypad mode, so the keypad keys send unique codes
-        "\033[?2026$p" // query support for synchronize output
+        "\033[?2004h" // force enable bracketed-paste events
     );
 }
 
@@ -1430,6 +1527,7 @@ void TerminalUI::restore_terminal()
         "\033[>4;0m"
         "\033[?1004l"
         "\033[?1049l"
+        "\033[?2004l"
         "\033[m" // set the terminal output back to default colours and style
     );
 }
@@ -1480,10 +1578,15 @@ void TerminalUI::set_ui_options(const Options& options)
 
     m_status_on_top = find("terminal_status_on_top").map(to_bool).value_or(false);
     m_set_title = find("terminal_set_title").map(to_bool).value_or(true);
+    m_title = find("terminal_title").map([](StringView s) { return String{s}; });
 
     auto synchronized = find("terminal_synchronized").map(to_bool);
     m_synchronized.set = (bool)synchronized;
     m_synchronized.requested = synchronized.value_or(false);
+    if (not m_synchronized.queried and not m_synchronized.set) {
+        write(STDOUT_FILENO, "\033[?2026$p");
+        m_synchronized.queried = true;
+    }
 
     m_shift_function_key = find("terminal_shift_function_key").map(str_to_int_ifp).value_or(default_shift_function_key);
 
@@ -1492,6 +1595,15 @@ void TerminalUI::set_ui_options(const Options& options)
 
     m_padding_char = find("terminal_padding_char").map([](StringView s) { return s.column_length() < 1 ? ' ' : s[0_char]; }).value_or(Codepoint{'~'});
     m_padding_fill = find("terminal_padding_fill").map(to_bool).value_or(false);
+
+    bool new_cursor_native = find("terminal_cursor_native").map(to_bool).value_or(false);
+    if (new_cursor_native != m_cursor_native)
+    {
+        m_cursor_native = new_cursor_native;
+        write(STDOUT_FILENO, m_cursor_native ? "\033[?25h" : "\033[?25l");
+    }
+
+    m_info_max_width = find("terminal_info_max_width").map(str_to_int_ifp).value_or(0);
 }
 
 }

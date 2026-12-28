@@ -162,13 +162,9 @@ the Shift modifier and moving will extend each selection instead.
     characters, see the `matching_pairs` option in <<options#,`:doc options`>>
 
 *x*::
-    select line on which the end of each selection lies (or next line when end lies
-    on an end-of-line)
-
-*<a-x>*::
     expand selections to contain full lines (including end-of-lines)
 
-*<a-X>*::
+*<a-x>*::
     trim selections to only contain full lines (not including last
     end-of-line)
 
@@ -296,7 +292,7 @@ Yanking (copying) and pasting use the *"* register by default (See <<registers#,
 *>*, *<gt>*::
     indent selected lines
 
-*<a\->>*, *<a-gt>*::
+*<a-\>>*, *<a-gt>*::
     indent selected lines, including empty lines
 
 *<*, *<lt>*::
@@ -309,14 +305,20 @@ Yanking (copying) and pasting use the *"* register by default (See <<registers#,
 *u*::
     undo last change
 
-*<a-u>*::
-    move backward in history
-
 *U*::
     redo last change
 
+*<c-j>*::
+    move forward in changes history
+
+*<c-k>*::
+    move backward in changes history
+
+*<a-u>*::
+    undo last selection change
+
 *<a-U>*::
-    move forward in history
+    redo last selection change
 
 *&*::
     align selections, align the cursor of each selection by inserting spaces
@@ -363,7 +365,7 @@ Yanking (copying) and pasting use the *"* register by default (See <<registers#,
 == Changes through external programs
 
 Shell expansions are available, (See <<expansions#shell-expansions,`:doc expansions shell-expansions`>>)
-The default command comes from the *|* register by default (See <<registers#,`:doc registers`>>)
+The default command comes from the *|* register (See <<registers#,`:doc registers`>>)
 
 *|*::
     pipe each selection through the given external filter program and
@@ -374,10 +376,10 @@ The default command comes from the *|* register by default (See <<registers#,`:d
     ignore its output.
 
 *!*::
-    insert command output before each selection.
+    insert and select command output before each selection.
 
 *<a-!>*::
-    append command output after each selection.
+    append and select command output after each selection.
 
 == Searching
 
@@ -428,6 +430,12 @@ Searches use the */* register by default (See <<registers#,`:doc registers`>>)
     *l*:::
         go to line end
 
+    *u*:::
+        go up one display line
+
+    *d*:::
+        go down one display line
+
     *i*:::
         go to non blank line start
 
@@ -476,6 +484,12 @@ Searches use the */* register by default (See <<registers#,`:doc registers`>>)
 
     *b*:::
         scroll to put the main selection on the bottom line of the window
+
+    *<*:::
+        scroll to put the main cursor on the leftmost column of the window
+
+    *>*:::
+        scroll to put the main cursor on the rightmost column of the window
 
     *h*:::
         scroll the window `count` columns left
@@ -536,9 +550,6 @@ Macros use the *@* register by default (See <<registers#,`:doc registers`>>)
 *q*::
     play a recorded macro
 
-*<esc>*::
-    end macro recording
-
 == Jump list
 
 Some commands, like the goto commands, buffer switch or search commands,
@@ -574,15 +585,15 @@ to skim through the jump list using:
     select first and last characters of each selection
 
 *C*::
-    copy the main selection to the next line
+    duplicate selections on the lines that follow them
 
 *<a-C>*::
-    copy the main selection to the previous line
+    duplicate selections on the lines that precede them
 
-*<space>*::
+*,*::
     clear selections to only keep the main one
 
-*<a-space>*::
+*<a-,>*::
     clear the main selection
 
 *<a-k>*::
@@ -614,19 +625,21 @@ For example, for a quoted string this will select the quotes, and
 for a word this will select trailing spaces.
 
 *<a-a>*::
-    select the whole object
+    select the whole surrounding object
 
 *[*::
-    select to the whole object start
+    select to the whole surrounding object start
 
 *]*::
-    select to the whole object end
+    select to the whole surrounding object end
 
 *{*::
-    extend selections to the whole object start
+    extend selections to the whole surrounding object start
 
 *}*::
-    extend selections to the whole object end
+    extend selections to the whole surrounding object end
+
+*<a-A>:: select each whole nested object in selections
 
 === Inner object
 
@@ -635,19 +648,22 @@ For example, for a quoted string this will *not* select the quotes, and
 for a word this will *not* select trailing spaces.
 
 *<a-i>*::
-    select the inner object
+    select the surrounding inner object
 
 *<a-[>*::
-    select to the inner object start
+    select to the surrounding inner object start
 
 *<a-]>*::
-    select to the inner object end
+    select to the surrounding inner object end
 
 *<a-{>*::
-    extend selections to the inner object start
+    extend selections to the surrounding inner object start
 
 *<a-}>*::
-    extend selections to the inner object end
+    extend selections to the surrounding inner object end
+
+*<a-I>*::
+    select each inner nested object in selections
 
 === Objects types
 
@@ -716,7 +732,7 @@ When pressing `:` in normal mode, Kakoune will open a prompt to enter
 a command.  The executed command line is stored in the *:* register
 (See <<registers#,`:doc registers`>>).
 
-During edition, a transient *clipboard* is available, its content is
+During editing, a transient *clipboard* is available, its content is
 empty at the start of prompt edition, and is not preserved afterwards.
 
 The following keys are recognized by this mode to help with editing
@@ -726,7 +742,7 @@ The following keys are recognized by this mode to help with editing
     validate prompt
 
 *<esc>*::
-    abandon without
+    abandon without validating prompt
 
 *<left>*, *<c-b>*::
     move cursor to previous character
@@ -798,7 +814,10 @@ The following keys are recognized by this mode to help with editing
     select previous completion candidate
 
 *<c-r>*::
-    insert then content of the register given by next key
+    insert the content of the register given by next key, if next key has
+    the Alt modifier, it will insert all values in the register joined with
+    spaces, else it will insert the main one. if it has the Control modifier,
+    it will quote the inserted value(s).
 
 *<c-v>*::
     insert next keystroke without interpreting it
@@ -817,13 +836,33 @@ The following keys are recognized by this mode to help with editing
 
 *<a-!>*::
     expand the typed expansions in currently entered text
-    (See <<expansions#typed-expansions,`:doc expansions typed-expansions`>>)
+    (See <<expansions#,`:doc expansions`>>)
 
 *<a-;>*, *<a-semicolon>*::
     escape to normal mode for a single command
 
 == User commands
 
-*,*::
+*<space>*::
     enter default `user mode` to access custom commands
     (See <<modes#user-mode,`:doc modes user-mode`>>)
+
+== Cancelling operations
+
+These keys are used to cancel long-running operations, either inside
+Kakoune or outside it. Because they are intended as a safety mechanism
+when something goes wrong, these keys are handled very early on in
+Kakoune's input processing, and therefore cannot be remapped in any mode.
+
+*<c-c>*::
+    Stop any external processes. If you ever see Kakoune display a message
+    like "waiting for shell command to finish", this key will stop
+    that command so you can regain control of Kakoune.
+    Technically, this key causes Kakoune to send the SIGINT signal
+    to its entire process group.
+
+*<c-g>*::
+    Cancel a long-running Kakoune operation, such as a regex search on a
+    very large file. This also clears Kakoune's input buffer, so any
+    commands that were waiting for the long-running operation to complete
+    will also be cancelled.

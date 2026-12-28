@@ -1,13 +1,12 @@
 #ifndef hook_manager_hh_INCLUDED
 #define hook_manager_hh_INCLUDED
 
-#include "hash_map.hh"
 #include "completion.hh"
 #include "safe_ptr.hh"
 #include "meta.hh"
 #include "enum.hh"
-
-#include <memory>
+#include "array.hh"
+#include "unique_ptr.hh"
 
 namespace Kakoune
 {
@@ -30,6 +29,8 @@ enum class Hook
     BufSetOption,
     ClientCreate,
     ClientClose,
+    ClientRenamed,
+    SessionRenamed,
     InsertChar,
     InsertDelete,
     InsertIdle,
@@ -48,6 +49,7 @@ enum class Hook
     NextKeyIdle,
     NormalKey,
     ModeChange,
+    EnterDirectory,
     RawKey,
     RegisterModified,
     WinClose,
@@ -75,6 +77,8 @@ constexpr auto enum_desc(Meta::Type<Hook>)
         {Hook::BufSetOption, "BufSetOption"},
         {Hook::ClientCreate, "ClientCreate"},
         {Hook::ClientClose, "ClientClose"},
+        {Hook::ClientRenamed, "ClientRenamed"},
+        {Hook::SessionRenamed, "SessionRenamed"},
         {Hook::InsertChar, "InsertChar"},
         {Hook::InsertDelete, "InsertDelete"},
         {Hook::InsertIdle, "InsertIdle"},
@@ -93,6 +97,7 @@ constexpr auto enum_desc(Meta::Type<Hook>)
         {Hook::NextKeyIdle, "NextKeyIdle"},
         {Hook::NormalKey, "NormalKey"},
         {Hook::ModeChange, "ModeChange"},
+        {Hook::EnterDirectory, "EnterDirectory"},
         {Hook::RawKey, "RawKey"},
         {Hook::RegisterModified, "RegisterModified"},
         {Hook::WinClose, "WinClose"},
@@ -119,24 +124,26 @@ public:
     HookManager(HookManager& parent);
     ~HookManager();
 
+    void reparent(HookManager& parent) { m_parent = &parent; }
+
     void add_hook(Hook hook, String group, HookFlags flags,
-                  Regex filter, String commands);
+                  Regex filter, String commands, Context& context);
     void remove_hooks(const Regex& regex);
     CandidateList complete_hook_group(StringView prefix, ByteCount pos_in_token);
     void run_hook(Hook hook, StringView param, Context& context);
 
 private:
+    struct HookData;
+
     HookManager();
     // the only one allowed to construct a root hook manager
     friend class Scope;
 
-    struct HookData;
-
     SafePtr<HookManager> m_parent;
-    Array<Vector<std::unique_ptr<HookData>, MemoryDomain::Hooks>, enum_desc(Meta::Type<Hook>{}).size()> m_hooks;
+    Array<Vector<UniquePtr<HookData>, MemoryDomain::Hooks>, enum_desc(Meta::Type<Hook>{}).size()> m_hooks;
 
     mutable Vector<std::pair<Hook, StringView>, MemoryDomain::Hooks> m_running_hooks;
-    mutable Vector<std::unique_ptr<HookData>, MemoryDomain::Hooks> m_hooks_trash;
+    mutable Vector<UniquePtr<HookData>, MemoryDomain::Hooks> m_hooks_trash;
 };
 
 }

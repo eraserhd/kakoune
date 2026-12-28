@@ -4,6 +4,8 @@
 #include "string.hh"
 #include "meta.hh"
 
+#include <cstdint>
+
 namespace Kakoune
 {
 
@@ -27,7 +29,9 @@ struct RankedMatch
     bool operator<(const RankedMatch& other) const;
     bool operator==(const RankedMatch& other) const { return m_candidate == other.m_candidate; }
 
-    explicit operator bool() const { return not m_candidate.empty(); }
+    explicit operator bool() const { return m_matches; }
+
+    void set_input_sequence_number(size_t i) { m_input_sequence_number = i; }
 
 private:
     template<typename TestFunc>
@@ -37,20 +41,23 @@ private:
     {
         None = 0,
         // Order is important, the highest bit has precedence for comparison
-        FirstCharMatch   = 1 << 0,
-        SingleWord       = 1 << 1,
-        Contiguous       = 1 << 2,
-        OnlyWordBoundary = 1 << 3,
-        Prefix           = 1 << 4,
+        SingleWord       = 1 << 0,
+        Contiguous       = 1 << 1,
+        OnlyWordBoundary = 1 << 2,
+        Prefix           = 1 << 3,
+        BaseName         = 1 << 4,
         SmartFullMatch   = 1 << 5,
         FullMatch        = 1 << 6,
     };
     friend constexpr bool with_bit_ops(Meta::Type<Flags>) { return true; }
 
     StringView m_candidate{};
+    bool m_matches = false;
     Flags m_flags = Flags::None;
+    int m_full_word_match_count = 0;
     int m_word_boundary_match_count = 0;
     int m_max_index = 0;
+    size_t m_input_sequence_number = 0;
 };
 
 }

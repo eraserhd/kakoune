@@ -30,26 +30,42 @@ highlighter is replaced with the new one.
 
 *show-matching*::
     highlight matching char of the character under the selections' cursor
-    using `MatchingChar` face
+    using `MatchingChar` face, with the following *options*:
+
+    *-previous*:::
+        fall back to the character before the cursor when the cursor is not
+        over a matching char
 
 *show-whitespaces* [options]::
     display symbols on top of whitespaces to make them more explicit
     using the `Whitespace` face, with the following *options*:
 
     *-lf* <separator>:::
-        a one character long separator that will replace line feeds
+        a one character long separator that will replace line feeds,
+        or an empty string to ignore them.
 
     *-spc* <separator>:::
-        a one character long separator that will replace spaces
+        a one character long separator that will replace spaces,
+        or an empty string to ignore them.
 
     *-nbsp* <separator>:::
-        a one character long separator that will replace non-breakable spaces
+        a one character long separator that will replace non-breakable spaces,
+        or an empty string to ignore them.
 
     *-tab* <separator>:::
-        a one character long separator that will replace tabulations
+        a one character long separator that will replace tabulations,
+        or an empty string to ignore them.
 
     *-tabpad* <separator>:::
         a one character long separator that will be appended to tabulations to honor the *tabstop* option
+
+    *-indent* <separator>:::
+        a one character long separator that will replace the first space in indentation 
+        according to the *indentwidth* option, or an empty string to ignore them.
+        This will use the `WhitespaceIndent` face.
+
+    *-only-trailing*:::
+        only highlight whitespaces at the end of the line
 
 *number-lines* [options]::
     show line numbers using the `LineNumbers`, `LineNumberCursor` and `LineNumbersWrapped` faces,
@@ -57,6 +73,9 @@ highlighter is replaced with the new one.
 
     *-relative*:::
         show line numbers relative to the main cursor line
+
+    *-full-relative*:::
+        same as relative but show main cursor line as 0
 
     *-hlcursor*:::
         highlight the cursor line with a separate face
@@ -95,8 +114,13 @@ highlighter is replaced with the new one.
 *fill* <face>::
     fill using the given *face*, mostly useful with regions highlighters
 
-*column* <number> <face>::
-    highlight column *number* with face *face*
+*column* <number> <face> [options]::
+    highlight column *number* with face *face*, with the following *options*:
+
+    *-ruler* <character>:::
+        a single character to display instead of empty or whitespace cells at
+        column *number*. If this option is provided, *face* will also not
+        apply to non-empty cells, and will only apply to *character*.
 
 *line* <number> <face>::
     highlight line *number* with face *face*
@@ -107,13 +131,13 @@ highlighter is replaced with the new one.
     This highlights C++ style comments in cyan, with an eventual 'TODO:'
     in yellow on red background:
 
---------------------------------------------------------------------
-add-highlighter window/ regex //\h*(TODO:)[^\n]* 0:cyan 1:yellow,red
---------------------------------------------------------------------
+-----------------------------------------------------------------
+add-highlighter window/ regex //\h*(TODO:)\N* 0:cyan 1:yellow,red
+-----------------------------------------------------------------
 
     capture_id can be either the capture number, or its name if a
     named capture is used in the regex (See
-    <<regex#Groups, `:doc regex Groups`>>)
+    <<regex#groups, `:doc regex groups`>>)
 
 *dynregex* <expression> <capture_id>:<face> ...::
     similar to regex, but expand (like a command parameter would) the
@@ -158,15 +182,39 @@ add-highlighter window/ ranges my_range
 *replace-ranges* <option_name>::
     use the data in the `range-specs` option of the given name to highlight
     the buffer. The string part of each tuple of the range-specs is
-    interpreted as markup string (see <<faces#markup-strings,
-    `:doc faces markup-strings`>>) and displayed in place of the range.
-    Here, the 3 first chars of the buffer will be replaced by the word 'red':
+    interpreted as markup string (see <<faces#markup-strings, `:doc faces
+    markup-strings`>>) and displayed in place of the range.  
+    Here, the 9 first chars of the buffer will be replaced by the string 
+    'some text':
 
 --------------------------------------------------------
 declare-option range-specs my_range
-set-option window my_range %val{timestamp} '1.1,1.3|red'
+set-option window my_range %val{timestamp} '1.1,1.9|some text'
 add-highlighter window/ replace-ranges my_range
 --------------------------------------------------------
+
+    The specified range may be shorter or longer than the replacement string
+    which will always be inserted fully. The specified range may also be
+    empty, making the replacement string a pure insertion.
+
+    For examples:
+
+    `1.1,1.1|sequipedalian`::
+         replaces the first character of the first line with
+         "sesquipedalian"
+
+    `2.1,2.3|red`::
+        replaces the first three characters of the second line with
+        "red"
+
+    `1.5+0|insert`::
+        insert "insert" characters in front of the 5th character
+        on the first line, if the first line is 4 character long
+        (including the newline) this will insert "insert" past the
+        newline, on the same visual line
+
+    `3.1,999.999|.`::
+        replaces the third through 999th lines with a single dot
 
 == Highlighting Groups
 
@@ -186,11 +234,12 @@ add-highlighter <path>/<name> <type> <params>...
 In order to specify which kinds of highlighters can be added to a
 given group, the *-passes* flag set can be passed along with the group
 name. Possible values for this option can be one or several (separated
-with a pipe sign) of *colorize*, *move* or *wrap* (default: *colorize*):
+with a pipe sign) of *colorize*, *move*, *wrap* or *replace*
+(default: *colorize*):
 
---------------------------------------------------------------
-add-highlighter window/<name> group -passes colorize|move|wrap
---------------------------------------------------------------
+----------------------------------------------------------------------
+add-highlighter window/<name> group -passes colorize|move|wrap|replace
+----------------------------------------------------------------------
 
 == Regions highlighters
 
@@ -218,15 +267,15 @@ add-highlighter <path>/<name>/<region_name> region \
 *recurse*::
     regex that defines the text that matches recursively an end token
     into the region, every match of *recurse* will consume a following
-    match of *end*, preventing it from closing the region.
+    match of *closing* regex, preventing it from closing the region.
 
 *type* and *params*::
     A highlighter type, and associated params, as they would be passed
     to `add-highlighter` if they were not applied as a region.
 
-If the *-match-capture* switch is passed, then region closing and recurse
-matches are considered valid for a given region opening match only if they
-matched the same content for the capture 1.
+If the *-match-capture* switch is passed, then region *closing* and *recurse*
+regex matches are considered valid for a given region opening match only if they
+matched the same content for the capture 1 in the *opening* regex.
 
 The *recurse* option is useful for regions that can be nested, for example
 the following construct:
@@ -299,3 +348,13 @@ add-highlighter window/ ref <name>
 ----------------------------------
 
 The ref can reference any named highlighter in the shared scope.
+
+Like the group highlighter, ref accepts a *-passes* flag set selecting the
+kinds of highlighters that are forwarded (default: *colorize*). A shared
+highlighter running in another pass, such as *replace-ranges*, needs the
+matching pass to be listed explicitly:
+
+---------------------------------------------------------
+add-highlighter shared/<name> replace-ranges <option_name>
+add-highlighter window/ ref -passes replace <name>
+---------------------------------------------------------

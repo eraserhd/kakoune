@@ -124,7 +124,7 @@ using the built-in `:doc` command.
      `---' `---'    cursor, use `<a-;>`, and to collapse the selection onto
                     its anchor, use `;`.
 
-                    Moreover, not only Kakoune expands the principle of
+                    Moreover, not only does Kakoune expand the principle of
                     "cursor" by introducing selections, but it also allows
         .---,       multiple selections within the same buffer. This makes
         | % |       it very convenient to modify text in multiple locations
@@ -225,7 +225,7 @@ using the built-in `:doc` command.
         `---'
         .---,       Note that the default "paste" primitive will insert the
         | P |       contents of the copy register after the current selection,
-        `---'       if you want copied test to be inserted before the current
+        `---'       if you want copied text to be inserted before the current
                     selection then you can use the `P` key.
 
 
@@ -322,8 +322,8 @@ using the built-in `:doc` command.
    | " |_. .---,    temporary search, one could make this primitive save the
    `---'  `| _ |    pattern to a different register, to preserve the default one,
            `---'    e.g., `"m*` to save the pattern to the `m` register, or even
-                    `"_*` to save the pattern to a "null" register, which not
-                    store anything written to it.
+                    `"_*` to save the pattern to a "null" register, which does 
+                    not store anything written to it.
 
                     ==[ CAPTURE GROUPS
 
@@ -356,14 +356,14 @@ using the built-in `:doc` command.
                     and additional manual editing of the selections is
         .---,       needed. In order to loop through all the selections and
         | ) |       remove the current one, two primitives are available:
-        `---'       respectively the parenthesis (`)`), and the alt/space
-                    key combination (`<a-space>`).
+        `---'       respectively the parenthesis (`)`), and the alt/comma
+                    key combination (`<a-,>`).
      .---, .---,
-     |alt|+|spc|    Example: given a list of three numbers all selected
+     |alt|+| , |    Example: given a list of three numbers all selected
      `---' `---'    individually, (e.g., `1 2 3`), deselecting the second
                     selection would be done by hitting the parenthesis primitive
                     (`)`) until the according selection is the current one,
-                    then hitting `<a-space>` to end up with only the first
+                    then hitting `<a-,>` to end up with only the first
                     and third number selected.
 
                     However, being able to trim out some selections out

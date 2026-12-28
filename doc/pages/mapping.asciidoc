@@ -23,11 +23,8 @@ The *map* command makes *key* behave as if the *keys* sequence was typed.
     *prompt*::
         prompts, such as when entering a command through *:*, or a regex through */*
 
-    *menu*::
-        mode entered when a menu is displayed with the 'menu' command
-
     *user*::
-        mode entered when the user prefix is hit (default: ',')
+        mode entered when the user prefix is hit (default: '<space>')
 
     *goto*::
         mode entered when the goto key is hit (default: 'g')
@@ -41,6 +38,10 @@ The *map* command makes *key* behave as if the *keys* sequence was typed.
 The context of execution of the above modes is always the current one at the
 time of execution of the mapping, except for *user* mode (always executed
 in a 'normal' context). Refer to <<modes#,`:doc modes`>> for more details.
+
+The optional *-atomic* switch controls how counts affect the mapping.
+Without *-atomic*, the count is passed to the first key in the mapping.
+With *-atomic*, a count greater than one repeats the whole mapping.
 
 An optional *-docstring* switch followed by a string can be used
 to describe what the mapping does. This docstring will be used
@@ -59,25 +60,23 @@ It's common to use a normal-mode or user-mode mapping to trigger a command,
 like this:
 
 ----
-map global user n ': make-next-error<ret>'
+map global user n :make-next-error<ret>
 ----
-
-Note the space between the `:` and the command. This prevents Kakoune from
-adding this command to the prompt history, so the user won't have to scroll
-past it to review commands they actually typed.
 
 If you make a normal-mode mapping, you can prefix it with a count or a register
 name like any other normal-mode key. You can forward this information to the
 command you invoke with the `%val{count}` and `%val{register}` expansions
-(See <<expansions#`:doc expansions`>>). For example:
+(See <<expansions#,`:doc expansions`>>). For example:
 
 ----
-map global normal = ': echo Got count %val{count} and reg %val{register}<ret>'
+map global normal = ':echo Got count %val{count} and reg %val{register}<ret>'
 ----
 
 == Mappable keys
 
-See <<keys#,`:doc keys`>> to discover the list of default bindings.
+See <<keys#,`:doc keys`>> to learn what each key does in each mode. The keys on
+the right-hand side of the mapping are not affected by other mappings, they
+always perform their original function.
 
 For *key* and *keys* in the *map* command, the following key names can
 be used:
@@ -138,15 +137,18 @@ be used:
 *<F1>*, *<F2>*, ...*<F12>*::
     Function keys.
 
-*<semicolon>*, *<percent>*::
-    The *;* and *%* characters, these keys allow reducing the amount of
-    backslash escaping in scripts (for example, `exec \%` becomes `exec
+*<semicolon>*, *<percent>*, *<quote>*, *<dquote>*::
+    The *;*, *%*, *'* and *"* characters, these keys allow reducing the amount
+    of backslash escaping in scripts (for example, `exec \%` becomes `exec
     <percent>`)
 
 NOTE: Although Kakoune allows many key combinations to be mapped, not every
 possible combination can be triggered. For example, due to limitations in
 the way terminals handle control characters, mappings like *<c-s-a>* are
 unlikely to work in Kakoune's terminal UI.
+
+Some keys, like `<c-c>` and `<c-g>`, cannot be remapped because they are
+used to cancel operations. See <<keys#cancelling-operations,`:doc keys cancelling-operations`>>.
 
 == Default mappings
 

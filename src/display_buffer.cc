@@ -2,11 +2,9 @@
 
 #include "assert.hh"
 #include "buffer.hh"
-#include "buffer_utils.hh"
 #include "face_registry.hh"
+#include "format.hh"
 #include "utf8.hh"
-
-#include "face_registry.hh"
 
 namespace Kakoune
 {
@@ -55,24 +53,56 @@ ColumnCount DisplayAtom::length() const
     return 0;
 }
 
-void DisplayAtom::trim_begin(ColumnCount count)
+bool DisplayAtom::empty() const
 {
     if (m_type == Range)
-        m_range.begin = utf8::advance(get_iterator(*m_buffer, m_range.begin),
-                                      get_iterator(*m_buffer, m_range.end),
-                                      count).coord();
+        return m_range.begin == m_range.end;
     else
-        m_text = m_text.substr(count).str();
+        return m_text.empty();
 }
 
-void DisplayAtom::trim_end(ColumnCount count)
+ColumnCount DisplayAtom::trim_begin(ColumnCount count)
 {
+    ColumnCount res = 0;
     if (m_type == Range)
-        m_range.end = utf8::advance(get_iterator(*m_buffer, m_range.end),
-                                    get_iterator(*m_buffer, m_range.begin),
-                                    -count).coord();
+    {
+        auto it = get_iterator(*m_buffer, m_range.begin);
+        auto end = get_iterator(*m_buffer, m_range.end);
+        while (it != end and res < count)
+            res += codepoint_width(utf8::read_codepoint(it, end));
+        m_range.begin = std::min(it.coord(), m_range.end);
+    }
     else
-        m_text = m_text.substr(0, m_text.column_length() - count).str();
+    {
+        auto it = m_text.begin();
+        while (it != m_text.end() and res < count)
+            res += codepoint_width(utf8::read_codepoint(it, m_text.end()));
+        m_text = String{it, m_text.end()};
+    }
+
+    return res;
+}
+
+ColumnCount DisplayAtom::trim_end_to_length(ColumnCount count)
+{
+    ColumnCount res = 0;
+    if (m_type == Range)
+    {
+        auto it = get_iterator(*m_buffer, m_range.begin);
+        auto end = get_iterator(*m_buffer, m_range.end);
+        while (it != end and res < count)
+            res += codepoint_width(utf8::read_codepoint(it, end));
+        m_range.end = std::min(it.coord(), m_range.end);
+    }
+    else
+    {
+        auto it = m_text.begin();
+        while (it != m_text.end() and res < count)
+            res += codepoint_width(utf8::read_codepoint(it, m_text.end()));
+        m_text = String{m_text.begin(), it};
+    }
+
+    return res;
 }
 
 DisplayLine::DisplayLine(AtomList atoms)
@@ -108,13 +138,17 @@ DisplayLine::iterator DisplayLine::split(iterator it, ColumnCount count)
     auto pos = utf8::advance(get_iterator(it->buffer(), it->begin()),
                              get_iterator(it->buffer(), it->end()),
                              count).coord();
+    if (pos == it->begin()) // Can happen if we try to split in the middle of a multi-column codepoint
+        return m_atoms.insert(it, {it->buffer(), {pos, pos}, it->face});
+    if (pos == it->end())
+        return std::prev(m_atoms.insert(std::next(it), {it->buffer(), {pos, pos}, it->face}));
     return split(it, pos);
 }
 
 DisplayLine::iterator DisplayLine::split(BufferCoord pos)
 {
     auto it = find_if(begin(), end(), [pos](const DisplayAtom& a) {
-        return (a.has_buffer_range() && a.begin() >= pos) ||
+        return (a.has_buffer_range() and a.begin() >= pos) or
                (a.type() == DisplayAtom::Range and a.end() > pos);
     });
     if (it == end() or it->begin() >= pos)
@@ -126,28 +160,40 @@ DisplayLine::iterator DisplayLine::insert(iterator it, DisplayAtom atom)
 {
     if (atom.has_buffer_range())
     {
-        m_range.begin  = std::min(m_range.begin, atom.begin());
+        m_range.begin = std::min(m_range.begin, atom.begin());
         m_range.end = std::max(m_range.end, atom.end());
     }
-    auto res = m_atoms.insert(it, std::move(atom));
-    compute_range();
-    return res;
+    return m_atoms.insert(it, std::move(atom));
 }
 
-void DisplayLine::push_back(DisplayAtom atom)
+DisplayAtom& DisplayLine::push_back(DisplayAtom atom)
 {
     if (atom.has_buffer_range())
     {
-        m_range.begin  = std::min(m_range.begin, atom.begin());
+        m_range.begin = std::min(m_range.begin, atom.begin());
         m_range.end = std::max(m_range.end, atom.end());
     }
     m_atoms.push_back(std::move(atom));
+    return m_atoms.back();
+}
+
+DisplayLine DisplayLine::extract(iterator beg, iterator end)
+{
+    if (beg == this->begin() and end == this->end())
+        return DisplayLine{std::move(*this)};
+
+    DisplayLine extracted{AtomList(std::move_iterator(beg), std::move_iterator(end))};
+    m_atoms.erase(beg, end);
+    if (extracted.m_range.begin == m_range.begin or
+        extracted.m_range.end == m_range.end)
+        compute_range(true);
+    return extracted;
 }
 
 DisplayLine::iterator DisplayLine::erase(iterator beg, iterator end)
 {
     auto res = m_atoms.erase(beg, end);
-    compute_range();
+    compute_range(true);
     return res;
 }
 
@@ -192,49 +238,72 @@ ColumnCount DisplayLine::length() const
     return len;
 }
 
-bool DisplayLine::trim(ColumnCount first_col, ColumnCount col_count)
+bool DisplayLine::trim(ColumnCount front, ColumnCount col_count)
 {
-    for (auto it = begin(); first_col > 0 and it != end(); )
+    return trim_from(0_col, front, col_count);
+}
+
+bool DisplayLine::trim_from(ColumnCount first_col, ColumnCount front, ColumnCount col_count)
+{
+    auto it = begin();
+    while (first_col > 0 and it != end())
     {
         auto len = it->length();
         if (len <= first_col)
         {
-            m_atoms.erase(it);
+            ++it;
             first_col -= len;
         }
         else
         {
-            it->trim_begin(first_col);
+            if (front > 0)
+                it = ++split(it, front);
             first_col = 0;
         }
     }
-    auto it = begin();
-    for (; it != end() and col_count > 0; ++it)
-        col_count -= it->length();
 
-    bool did_trim = it != end() || col_count < 0;
-    if (col_count < 0)
-        (it-1)->trim_end(-col_count);
+    auto front_it = it;
+    Optional<DisplayAtom> padding;
+    while (front > 0 and it != end())
+    {
+        front -= it->trim_begin(front);
+        kak_assert(it->empty() or front <= 0);
+        if (front < 0)
+            padding.emplace(it->has_buffer_range()
+                ? DisplayAtom{it->buffer(), {it->begin(), it->begin()}, String{' ', -front}, it->face}
+                : DisplayAtom{String{' ', -front}, it->face});
+
+        if (it->empty())
+            ++it;
+    }
+    it = m_atoms.erase(front_it, it);
+    if (padding)
+        it = m_atoms.insert(it, std::move(*padding));
+
+    it = begin();
+    for (; it != end() and col_count > 0; ++it)
+        col_count -= it->trim_end_to_length(col_count);
+    bool did_trim = it != end() and col_count == 0;
     m_atoms.erase(it, end());
 
-    compute_range();
+    compute_range(true);
     return did_trim;
 }
 
 const BufferRange init_range{ {INT_MAX, INT_MAX}, {INT_MIN, INT_MIN} };
 
-void DisplayLine::compute_range()
+void DisplayLine::compute_range(bool preserve_if_no_atoms)
 {
-    m_range = init_range;
-    for (auto& atom : m_atoms)
+    auto first = find_if(m_atoms, [](const auto& atom) { return atom.has_buffer_range(); });
+    if (first == m_atoms.end())
+        m_range = preserve_if_no_atoms and m_range != init_range ? m_range : BufferRange{{0, 0}, {0, 0}};
+    else
     {
-        if (not atom.has_buffer_range())
-            continue;
-        m_range.begin  = std::min(m_range.begin, atom.begin());
-        m_range.end = std::max(m_range.end, atom.end());
+        auto last = std::find_if(m_atoms.rbegin(), std::reverse_iterator(first+1), [](const auto& atom) { return atom.has_buffer_range(); });
+        m_range.begin = first->begin();
+        m_range.end = last->end();
     }
-    if (m_range == init_range)
-        m_range = { { 0, 0 }, { 0, 0 } };
+
     kak_assert(m_range.begin <= m_range.end);
 }
 
@@ -243,7 +312,7 @@ void DisplayBuffer::compute_range()
     m_range = init_range;
     for (auto& line : m_lines)
     {
-        m_range.begin  = std::min(line.range().begin, m_range.begin);
+        m_range.begin = std::min(line.range().begin, m_range.begin);
         m_range.end = std::max(line.range().end, m_range.end);
     }
     if (m_range == init_range)

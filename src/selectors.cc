@@ -2,7 +2,9 @@
 
 #include "buffer_utils.hh"
 #include "context.hh"
+#include "event_manager.hh"
 #include "flags.hh"
+#include "option_manager.hh"
 #include "option_types.hh"
 #include "regex.hh"
 #include "selection.hh"
@@ -140,9 +142,7 @@ template Optional<Selection> select_to_previous_word<WordType::Word>(const Conte
 template Optional<Selection> select_to_previous_word<WordType::WORD>(const Context&, const Selection&);
 
 template<WordType word_type>
-Optional<Selection>
-select_word(const Context& context, const Selection& selection,
-            int count, ObjectFlags flags)
+Optional<Selection> select_word(const Context& context, const Selection& selection, int count, ObjectFlags flags)
 {
     auto extra_word_chars = get_extra_word_chars(context);
     auto& buffer = context.buffer();
@@ -173,22 +173,8 @@ select_word(const Context& context, const Selection& selection,
 template Optional<Selection> select_word<WordType::Word>(const Context&, const Selection&, int, ObjectFlags);
 template Optional<Selection> select_word<WordType::WORD>(const Context&, const Selection&, int, ObjectFlags);
 
-Optional<Selection>
-select_line(const Context& context, const Selection& selection)
-{
-    auto& buffer = context.buffer();
-    auto line = selection.cursor().line;
-    // Next line if line fully selected
-    if (selection.anchor() <= BufferCoord{line, 0_byte} and
-        selection.cursor() == BufferCoord{line, buffer[line].length() - 1} and
-        line != buffer.line_count() - 1)
-        ++line;
-    return Selection{{line, 0_byte}, {line, buffer[line].length() - 1, max_column}};
-}
-
 template<bool only_move>
-Optional<Selection>
-select_to_line_end(const Context& context, const Selection& selection)
+Optional<Selection> select_to_line_end(const Context& context, const Selection& selection)
 {
     auto& buffer = context.buffer();
     BufferCoord begin = selection.cursor();
@@ -197,14 +183,13 @@ select_to_line_end(const Context& context, const Selection& selection)
                                      buffer.iterator_at(line)).coord();
     if (end < begin) // Do not go backward when cursor is on eol
         end = begin;
-    return Selection{only_move ? end : begin, {end, max_column}};
+    return Selection{only_move ? end : begin, {end, max_non_eol_column}};
 }
 template Optional<Selection> select_to_line_end<false>(const Context&, const Selection&);
 template Optional<Selection> select_to_line_end<true>(const Context&, const Selection&);
 
 template<bool only_move>
-Optional<Selection>
-select_to_line_begin(const Context&, const Selection& selection)
+Optional<Selection> select_to_line_begin(const Context&, const Selection& selection)
 {
     BufferCoord begin = selection.cursor();
     BufferCoord end = begin.line;
@@ -213,8 +198,7 @@ select_to_line_begin(const Context&, const Selection& selection)
 template Optional<Selection> select_to_line_begin<false>(const Context&, const Selection&);
 template Optional<Selection> select_to_line_begin<true>(const Context&, const Selection&);
 
-Optional<Selection>
-select_to_first_non_blank(const Context& context, const Selection& selection)
+Optional<Selection> select_to_first_non_blank(const Context& context, const Selection& selection)
 {
     auto& buffer = context.buffer();
     auto it = buffer.iterator_at(selection.cursor().line);
@@ -224,8 +208,7 @@ select_to_first_non_blank(const Context& context, const Selection& selection)
 }
 
 template<bool forward>
-Optional<Selection>
-select_matching(const Context& context, const Selection& selection)
+Optional<Selection> select_matching(const Context& context, const Selection& selection)
 {
     auto& buffer = context.buffer();
     auto& matching_pairs = context.options()["matching_pairs"].get<Vector<Codepoint, MemoryDomain::Options>>();
@@ -300,16 +283,19 @@ find_opening(Iterator pos, const Container& container,
     // When on the token of a non-nestable block, we want to consider it opening
     if (nestable and
         backward_regex_search(container.begin(), pos,
-                              container.begin(), container.end(), res, closing) and
+                              container.begin(), container.end(), res, closing,
+                              RegexExecFlags::None, EventManager::handle_urgent_events) and
         res[0].second == pos)
         pos = res[0].first;
 
-    using RegexIt = RegexIterator<Iterator, RegexMode::Backward>;
-    for (auto&& match : RegexIt{container.begin(), pos, container.begin(), container.end(), opening})
+    using RegexIt = RegexIterator<Iterator, RegexMode::Backward, const Regex, void (*)()>;
+    for (auto&& match : RegexIt{container.begin(), pos, container.begin(), container.end(), opening,
+                                RegexExecFlags::None, EventManager::handle_urgent_events})
     {
         if (nestable)
         {
-            for (auto m [[maybe_unused]] : RegexIt{match[0].second, pos, container.begin(), container.end(), closing})
+            for (auto m [[maybe_unused]] : RegexIt{match[0].second, pos, container.begin(), container.end(), closing,
+                                                   RegexExecFlags::None, EventManager::handle_urgent_events})
                 ++level;
         }
 
@@ -327,12 +313,13 @@ find_closing(Iterator pos, const Container& container,
              const Regex& opening, const Regex& closing,
              int level, bool nestable)
 {
-    using RegexIt = RegexIterator<Iterator, RegexMode::Forward>;
-    for (auto match : RegexIt{pos, container.end(), container.begin(), container.end(), closing})
+    for (auto match : RegexIterator{pos, container.end(), container.begin(), container.end(), closing,
+                                    RegexExecFlags::None, EventManager::handle_urgent_events})
     {
         if (nestable)
         {
-            for (auto m [[maybe_unused]] : RegexIt{pos, match[0].first, container.begin(), container.end(), opening})
+            for (auto m [[maybe_unused]] : RegexIterator{pos, match[0].first, container.begin(), container.end(), opening,
+                                                         RegexExecFlags::None, EventManager::handle_urgent_events})
                 ++level;
         }
 
@@ -369,7 +356,8 @@ find_surrounding(const Container& container, Iterator pos,
             return {};
     }
     else if (MatchResults<Iterator> res;
-             regex_search(pos, container.end(), container.begin(), container.end(), res, opening) and
+             regex_search(pos, container.end(), container.begin(), container.end(), res, opening,
+                          RegexExecFlags::None, EventManager::handle_urgent_events) and
              res[0].first == pos) // Skip opening match if pos lies on it
         last = empty(res[0]) ? std::next(res[0].second) : res[0].second;
 
@@ -382,7 +370,7 @@ find_surrounding(const Container& container, Iterator pos,
             return {};
     }
     if (first > last)
-        last = first;
+        return {};
 
     return std::pair<Iterator, Iterator>{first, last};
 }
@@ -433,6 +421,12 @@ select_to_reverse(const Context& context, const Selection& selection,
                   Codepoint c, int count, bool inclusive)
 {
     auto& buffer = context.buffer();
+
+    // if we are selecting backwards from the beginning of the buffer,
+    // there is nothing more that can be selected.
+    if (selection.cursor() == buffer.begin())
+        return {};
+
     Utf8Iterator begin{buffer.iterator_at(selection.cursor()), buffer};
     Utf8Iterator end = begin;
     do
@@ -496,7 +490,7 @@ select_sentence(const Context& context, const Selection& selection,
     BufferIterator first = buffer.iterator_at(selection.cursor());
     BufferIterator last;
 
-    for (++count; count > 0; --count)
+    for (int i = 0; i <= count; ++i)
     {
         if (not (flags & ObjectFlags::ToEnd) and first != buffer.begin())
         {
@@ -507,7 +501,7 @@ select_sentence(const Context& context, const Selection& selection,
                 first = prev_non_blank;
         }
 
-        if (last == BufferIterator{})
+        if (i == 0)
             last = first;
 
         if (flags & ObjectFlags::ToBegin)
@@ -565,7 +559,7 @@ select_paragraph(const Context& context, const Selection& selection,
     BufferIterator first = buffer.iterator_at(selection.cursor());
     BufferIterator last;
 
-    for (++count; count > 0; --count)
+    for (int i = 0; i <= count; ++i)
     {
         if (not (flags & ObjectFlags::ToEnd) and first.coord() > BufferCoord{0,1} and
             is_eol(*(first-1)) and first-1 != buffer.begin() and is_eol(*(first-2)))
@@ -574,7 +568,7 @@ select_paragraph(const Context& context, const Selection& selection,
                  first != buffer.begin() and (first+1) != buffer.end() and
                  is_eol(*(first-1)) and is_eol(*first))
             ++first;
-        if (last == BufferIterator{})
+        if (i == 0)
             last = first;
 
         if ((flags & ObjectFlags::ToBegin) and first != buffer.begin())
@@ -821,12 +815,236 @@ select_argument(const Context& context, const Selection& selection,
                      end.coord()};
 }
 
+Vector<Selection> for_each_sel(const Context& context, auto&& callback)
+{
+    auto& buffer = context.buffer();
+    Vector<Selection> res;
+    for (auto& sel : context.selections())
+        callback(res, buffer.iterator_at(sel.min()), buffer.iterator_at(buffer.char_next(sel.max())));
+    if (res.empty())
+        throw runtime_error("nothing selected");
+    return res;
+}
+
+template<WordType word_type>
+Vector<Selection> select_nested_words(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_word = [extra_word_chars=get_extra_word_chars(context)](Codepoint c) { return Kakoune::is_word<word_type>(c, extra_word_chars); };
+    auto is_not_word = [&](Codepoint c) { return not is_word(c); };
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator beg, BufferIterator end) {
+        for (auto it = Utf8Iterator{beg, context.buffer()}; it != end; )
+        {
+            if (not skip_while(it, end, is_not_word))
+                break;
+            auto start = it;
+            skip_while(it, end, is_word);
+            if (not (flags & ObjectFlags::Inner))
+                skip_while(it, end, is_horizontal_blank);
+            res.push_back({start.base().coord(), context.buffer().char_prev(it.base().coord())});
+        }
+    });
+}
+template Vector<Selection> select_nested_words<Word>(const Context& context, int count, ObjectFlags flags);
+template Vector<Selection> select_nested_words<WORD>(const Context& context, int count, ObjectFlags flags);
+
+Vector<Selection> select_nested_numbers(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_digit = [](char c) { return c >= '0' and c <= '9'; };
+    auto is_number = [&](char c) { return is_digit(c) or (not (flags & ObjectFlags::Inner) and c == '.'); };
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator it, BufferIterator end) {
+        while (it != end)
+        {
+            if (not skip_while(it, end, [&](char c) { return not (c == '-' or is_number(c)); }))
+                break;
+
+            auto start = it;
+            if (*it == '-')
+                ++it;
+            skip_while(it, end, is_number);
+            if (it == start)
+                ++it;
+            else if (std::find_if(start, it, is_digit) != it)
+                res.push_back({start.coord(), context.buffer().char_prev(it.coord())});
+        }
+    });
+}
+
+Vector<Selection> select_nested_sentences(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_end_of_sentence = [](char c) { return c == '.' or c == ';' or c == '!' or c == '?'; };
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator it, BufferIterator end) {
+        while (it != end)
+        {
+            if (not skip_while(it, end, [](char c) { return c == ' ' or c == '\n' or c == '\t'; }))
+                break;
+            auto start = it;
+            it = std::find_if(it, end, is_end_of_sentence);
+            if (it != end)
+            {
+                ++it;
+                if (not (flags & ObjectFlags::Inner))
+                    skip_while(it, end, [](char c) { return c == ' '; });
+            }
+            res.push_back({start.coord(), context.buffer().char_prev(it.coord())});
+        }
+    });
+}
+
+Vector<Selection> select_nested_paragraphs(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_eol = [](char c) { return c == '\n'; };
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator it, BufferIterator end) {
+        while (it != end)
+        {
+            auto start = std::find_if(it, end, [&](char c) {return not is_eol(c); });
+            int consecutive_eols = 0;
+            for (it = start; it != end; ++it)
+            {
+                if (is_eol(*it))
+                {
+                    ++consecutive_eols;
+                    if (consecutive_eols == 2 and (flags & ObjectFlags::Inner))
+                        break;
+                }
+                else if (consecutive_eols >= 2)
+                    break;
+                else
+                    consecutive_eols = 0;
+            }
+            res.push_back({start.coord(), context.buffer().char_prev(it.coord())});
+        }
+    });
+}
+
+Vector<Selection> select_nested_whitespaces(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_whitespace = [&](char c) { return c == ' ' or c == '\t' or (not (flags & ObjectFlags::Inner) and c == '\n'); };
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator it, BufferIterator end) {
+        while (it != end)
+        {
+            if (not skip_while(it, end, [&](char c) { return not is_whitespace(c); }))
+                break;
+            auto start = it;
+            skip_while(it, end, is_whitespace);
+            res.push_back({start.coord(), context.buffer().char_prev(it.coord())});
+        }
+    });
+}
+
+Vector<Selection> select_nested_indents(const Context& context, int count, ObjectFlags flags)
+{
+    throw runtime_error("nested indents are not implemented");
+}
+
+Vector<Selection> select_nested_arguments(const Context& context, int count, ObjectFlags flags)
+{
+    auto is_whitespace = [&](char c) { return c == ' ' or c == '\t' or c == '\n'; };
+    const bool inner = (flags & ObjectFlags::Inner);
+    auto& buffer = context.buffer();
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator it, BufferIterator end) {
+        auto start = it;
+        int level = 0;
+        while (it != end)
+        {
+            switch(*it)
+            {
+                case '(': case '[': case '{': ++level; ++it; break;
+                case ')': case ']': case '}': --level; ++it; break;
+                case ',': case ';':
+                    if (level == 0)
+                    {
+                        res.push_back({start.coord(), inner ? buffer.char_prev(it.coord()) : it.coord()});
+                        ++it;
+                        while (inner and it != end and is_whitespace(*it))
+                            ++it;
+                        start = it;
+                        break;
+                    }
+                    [[fallthrough]];
+                default: ++it; break;
+            }
+        }
+        if (start != it)
+            res.push_back({start.coord(), context.buffer().char_prev(it.coord())});
+    });
+}
+
+Vector<Selection> regex_select_nested(const Context& context, const Regex& opening, const Regex& closing, int count, ObjectFlags flags)
+{
+    kak_assert(opening != closing);
+    auto& buffer = context.buffer();
+    const bool inner = (flags & ObjectFlags::Inner);
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator beg, BufferIterator end) {
+        RegexIterator opening_matches{beg, end, buffer.begin(), buffer.end(), opening, RegexExecFlags::None, EventManager::handle_urgent_events};
+        RegexIterator closing_matches{beg, end, buffer.begin(), buffer.end(), closing, RegexExecFlags::None, EventManager::handle_urgent_events};
+        auto opening_it = opening_matches.begin(), closing_it = closing_matches.begin();
+        auto opening_end = opening_matches.end(),  closing_end = closing_matches.end();
+
+        Optional<BufferIterator> start;
+        int level = -count - 1;
+        while (opening_it != opening_end and closing_it != closing_end)
+        {
+            while (opening_it != opening_end and (closing_it == closing_end or (*opening_it)[0].first < (*closing_it)[0].first))
+            {
+                if (++level == 0)
+                    start = inner ? (*opening_it)[0].second : (*opening_it)[0].first;
+                ++opening_it;
+            }
+            while (closing_it != closing_end and (opening_it == opening_end or (*closing_it)[0].first < (*opening_it)[0].first))
+            {
+                if (level-- == 0 and start)
+                {
+                    auto end_coord = buffer.char_prev((inner ? (*closing_it)[0].first : (*closing_it)[0].second).coord());
+                    if (start->coord() <= end_coord)
+                        res.push_back({start->coord(), end_coord});
+                    start.reset();
+                }
+                ++closing_it;
+            }
+        }
+        if (start)
+            res.push_back({start->coord(), buffer.char_prev(end.coord())});
+    });
+}
+
+Vector<Selection> regex_select_nested(const Context& context, const Regex& delimiter, ObjectFlags flags)
+{
+    auto& buffer = context.buffer();
+    const bool inner = (flags & ObjectFlags::Inner);
+
+    return for_each_sel(context, [&](Vector<Selection>& res, BufferIterator beg, BufferIterator end) {
+        Optional<BufferIterator> start;
+        for (auto m : RegexIterator{beg, end, buffer.begin(), buffer.end(),
+                                    delimiter, RegexExecFlags::None, EventManager::handle_urgent_events})
+        {
+            if (not start)
+                start = inner ? m[0].second : m[0].first;
+            else
+            {
+                auto end_coord = buffer.char_prev((inner ? m[0].first : m[0].second).coord());
+                if (start->coord() <= end_coord)
+                    res.push_back({start->coord(), end_coord});
+                start.reset();
+            }
+        }
+        if (start)
+            res.push_back({start->coord(), buffer.char_prev(end.coord())});
+    });
+}
+
 Optional<Selection>
 select_lines(const Context& context, const Selection& selection)
 {
     auto& buffer = context.buffer();
     BufferCoord anchor = selection.anchor();
-    BufferCoord cursor  = selection.cursor();
+    BufferCoord cursor = selection.cursor();
     BufferCoord& to_line_start = anchor <= cursor ? anchor : cursor;
     BufferCoord& to_line_end = anchor <= cursor ? cursor : anchor;
 
@@ -841,7 +1059,7 @@ trim_partial_lines(const Context& context, const Selection& selection)
 {
     auto& buffer = context.buffer();
     BufferCoord anchor = selection.anchor();
-    BufferCoord cursor  = selection.cursor();
+    BufferCoord cursor = selection.cursor();
     BufferCoord& to_line_start = anchor <= cursor ? anchor : cursor;
     BufferCoord& to_line_end = anchor <= cursor ? cursor : anchor;
 
@@ -875,11 +1093,13 @@ static bool find_next(const Buffer& buffer, const BufferIterator& pos,
 {
     if (pos != buffer.end() and
         regex_search(pos, buffer.end(), buffer.begin(), buffer.end(),
-                     matches, ex, match_flags(buffer, pos, buffer.end())))
+                     matches, ex, match_flags(buffer, pos, buffer.end()),
+                     EventManager::handle_urgent_events))
         return true;
     wrapped = true;
     return regex_search(buffer.begin(), buffer.end(), buffer.begin(), buffer.end(),
-                        matches, ex, match_flags(buffer, buffer.begin(), buffer.end()));
+                        matches, ex, match_flags(buffer, buffer.begin(), buffer.end()),
+                        EventManager::handle_urgent_events);
 }
 
 static bool find_prev(const Buffer& buffer, const BufferIterator& pos,
@@ -890,20 +1110,21 @@ static bool find_prev(const Buffer& buffer, const BufferIterator& pos,
         backward_regex_search(buffer.begin(), pos, buffer.begin(), buffer.end(),
                               matches, ex,
                               match_flags(buffer, buffer.begin(), pos) |
-                              RegexExecFlags::NotInitialNull))
+                              RegexExecFlags::NotInitialNull,
+                              EventManager::handle_urgent_events))
         return true;
     wrapped = true;
     return backward_regex_search(buffer.begin(), buffer.end(), buffer.begin(), buffer.end(),
                                  matches, ex,
                                  match_flags(buffer, buffer.begin(), buffer.end()) |
-                                 RegexExecFlags::NotInitialNull);
+                                 RegexExecFlags::NotInitialNull,
+                                 EventManager::handle_urgent_events);
 }
 
-template<RegexMode mode>
-Selection find_next_match(const Context& context, const Selection& sel, const Regex& regex, bool& wrapped)
+Selection find_next_match(const Context& context, const Selection& sel, const Regex& regex, RegexMode mode, bool& wrapped)
 {
-    static_assert(is_direction(mode));
-    constexpr bool forward = mode & RegexMode::Forward;
+    kak_assert(is_direction(mode));
+    const bool forward = mode & RegexMode::Forward;
     auto& buffer = context.buffer();
     MatchResults<BufferIterator> matches;
     auto pos = buffer.iterator_at(forward ? sel.max() : sel.min());
@@ -926,8 +1147,6 @@ Selection find_next_match(const Context& context, const Selection& sel, const Re
 
     return {begin.coord(), end.coord(), std::move(captures)};
 }
-template Selection find_next_match<RegexMode::Forward>(const Context&, const Selection&, const Regex&, bool&);
-template Selection find_next_match<RegexMode::Backward>(const Context&, const Selection&, const Regex&, bool&);
 
 Vector<Selection> select_matches(const Buffer& buffer, ConstArrayView<Selection> selections, const Regex& regex, int capture_idx)
 {
@@ -942,7 +1161,8 @@ Vector<Selection> select_matches(const Buffer& buffer, ConstArrayView<Selection>
         auto sel_beg = buffer.iterator_at(sel.min());
         auto sel_end = utf8::next(buffer.iterator_at(sel.max()), buffer.end());
 
-        for (auto&& match : RegexIterator{sel_beg, sel_end, vm, match_flags(buffer, sel_beg, sel_end)})
+        for (auto&& match : RegexIterator{sel_beg, sel_end, vm, match_flags(buffer, sel_beg, sel_end),
+                                          EventManager::handle_urgent_events})
         {
             auto capture = match[capture_idx];
             if (not capture.matched or capture.first == sel_end)
@@ -955,7 +1175,6 @@ Vector<Selection> select_matches(const Buffer& buffer, ConstArrayView<Selection>
                                                  submatch.second.coord()));
 
             auto begin = capture.first, end = capture.second;
-            kak_assert(result.empty() or begin.coord() >= result.back().min());
             result.push_back(
                 keep_direction({ begin.coord(),
                                  (begin == end ? end : utf8::previous(end, begin)).coord(),
@@ -964,6 +1183,8 @@ Vector<Selection> select_matches(const Buffer& buffer, ConstArrayView<Selection>
     }
     if (result.empty())
         throw runtime_error("nothing selected");
+
+    std::sort(result.begin(), result.end(), compare_selections);
     return result;
 }
 
@@ -974,11 +1195,11 @@ Vector<Selection> split_on_matches(const Buffer& buffer, ConstArrayView<Selectio
 
     Vector<Selection> result;
     auto buf_end = buffer.end();
-    auto buf_begin = buffer.begin();
     ThreadedRegexVM<BufferIterator, RegexMode::Forward | RegexMode::Search> vm{*regex.impl()};
     for (auto& sel : selections)
     {
-        auto begin = buffer.iterator_at(sel.min());
+        auto sel_begin = buffer.iterator_at(sel.min());
+        auto begin = sel_begin;
         auto sel_end = utf8::next(buffer.iterator_at(sel.max()), buf_end);
 
         for (auto&& match : RegexIterator{begin, sel_end, vm, match_flags(buffer, begin, sel_end)})
@@ -988,7 +1209,7 @@ Vector<Selection> split_on_matches(const Buffer& buffer, ConstArrayView<Selectio
             if (end == buf_end)
                 continue;
 
-            if (end != buf_begin)
+            if (end != sel_begin)
             {
                 auto sel_end = (begin == end) ? end : utf8::previous(end, begin);
                 result.push_back(keep_direction({ begin.coord(), sel_end.coord() }, sel));
@@ -1012,7 +1233,9 @@ UnitTest test_find_surrounding{[]()
                                     Regex{"\\Q" + opening, RegexCompileFlags::Backward},
                                     Regex{"\\Q" + closing, RegexCompileFlags::Backward},
                                     flags, level);
-        kak_assert(res);
+        kak_assert((not res) == expected.empty());
+        if (not res)
+            return;
         auto min = std::min(res->first, res->second),
              max = std::max(res->first, res->second);
         kak_assert(StringView{min, max+1} == expected);
@@ -1022,7 +1245,7 @@ UnitTest test_find_surrounding{[]()
     check_equal(s.begin() + 13, '[', ']', ObjectFlags::ToBegin | ObjectFlags::ToEnd | ObjectFlags::Inner, 0, "bar { baz[] }");
     check_equal(s.begin() + 5, '[', ']', ObjectFlags::ToBegin | ObjectFlags::ToEnd, 0, "[bar { baz[] }]");
     check_equal(s.begin() + 10, '{', '}', ObjectFlags::ToBegin | ObjectFlags::ToEnd, 0, "{ baz[] }");
-    check_equal(s.begin() + 16, '[', ']', ObjectFlags::ToBegin | ObjectFlags::ToEnd | ObjectFlags::Inner, 0, "]");
+    check_equal(s.begin() + 16, '[', ']', ObjectFlags::ToBegin | ObjectFlags::ToEnd | ObjectFlags::Inner, 0, "");
     check_equal(s.begin() + 18, '[', ']', ObjectFlags::ToBegin | ObjectFlags::ToEnd, 0, "[bar { baz[] }]");
     check_equal(s.begin() + 6, '[', ']', ObjectFlags::ToBegin, 0, "[b");
 

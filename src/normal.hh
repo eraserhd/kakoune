@@ -3,14 +3,15 @@
 
 #include "optional.hh"
 #include "keys.hh"
-#include "keymap_manager.hh"
 #include "string.hh"
 #include "exception.hh"
 
 namespace Kakoune
 {
 
+class Buffer;
 class Context;
+enum class KeymapMode : char;
 
 struct no_selections_remaining : runtime_error
 {
@@ -39,6 +40,15 @@ struct KeyInfo
 
 String build_autoinfo_for_mapping(const Context& context, KeymapMode mode,
                                   ConstArrayView<KeyInfo> built_ins);
+
+enum class PasteMode
+{
+    Append,
+    Insert,
+    Replace
+};
+
+BufferCoord paste_pos(Buffer& buffer, BufferCoord min, BufferCoord max, PasteMode mode, bool linewise);
 
 }
 

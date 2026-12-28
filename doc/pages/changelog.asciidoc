@@ -1,7 +1,124 @@
 = Changelog
 
+To control the startup info message, see <<options#startup-info,`:doc options startup-info`>>
+
 This changelog contains major and/or breaking changes to Kakoune between
 released versions.
+
+== Development Version
+
+* A local scope is now active when evaluating a command line
+
+* The `-passes` switch of the `group` and `ref` highlighters now accepts
+  `replace`, allowing `replace-ranges` highlighters to be put in groups
+  and referenced from the shared scope
+
+== Kakoune 2026.05.21
+
+* Support the `\N` escape sequence in regex (like in PCRE, matches `[^\n]`).
+
+* `enter-user-mode` support the `-count` and `-register` switches to forward
+  those parameters to the underlying normal mode
+
+* `arrange-buffers -back` switch to arrange provided buffers to the back of
+  the buffer list.
+
+== Kakoune 2026.04.12
+
+* `finaleol` option to support writing files that do not end with an final
+  end-of-line byte
+
+* `FocusIn`/`FocusOut` events on suspend
+
+* `%val{buffile}` is now empty for scratch buffers
+
+* Reworked Json UI draw_status call to give UI implementation more control,
+  added cursor pos to the draw call and removed the set_cursor call
+
+* `number-lines -full-relative` switch to keep a smaller line number gutter.
+
+* `<a-I>` and `<a-A>` to select nested text objects
+
+* `kak -C <session>` connects to a session or creates it if it does not exist.
+
+== Kakoune 2025.06.03
+
+* Expose env vars that are mentioned in the arguments passed to shell expansions
+
+* Support for colored double underlines
+
+* `git apply` can now operate on selected changes in the current buffer's
+  file (useful for quick (un)staging and reverting)
+
+* `exec/eval -client` switch accepts '*' for all clients and comma separated
+  list of client names.
+
+== Kakoune 2024.05.18
+
+* Fixed tests on Alpine Linux and *BSD
+
+== Kakoune 2024.05.09
+
+* `flag-lines -after` switch to display text after the line
+
+* `shell-script-candidates` completion now runs the script asynchronously
+  while displaying and updating results live.
+
+* `%val{window_range}` elements are now emitted as different strings
+
+* `+` only duplicates identical selections a single time to avoid surprising
+  and slow exponential growth in the number of selections.
+
+* `daemonize-session` command makes it possible to convert the current session
+  to a daemon one (which will not exit on last client disconnecting)
+
+* View mode commands and mouse scrolling no longer change selections when those go off-screen.
+
+* New commands `git apply`, `git blame-jump`, `git edit` and `git grep`.
+
+* `git blame` now also works in `git-diff` and `git-log` buffers.
+
+* Completions provided via `shell-script-candidates` or `completers` are no longer sorted if the typed text is empty.
+
+* The `terminal` alias has been replaced with a command that selects terminal program and placement based on windowing options.
+
+* `local` scopes in `commands` and `evaluate-commands`.
+
+== Kakoune 2023.08.08
+
+* Fix compilation errors on FreeBSD and MacOS using clang
+
+== Kakoune 2023.07.29
+
+* `<a-u>` and `<a-U>` now undo/redo selection changes; the previous meaning
+  of moving in history tree has been moved to `<c-j>` and `<c-k>`
+
+* `%exp{...}` expansions provide flexible quoting for expanded strings
+  (as double quoted strings)
+
+* `<c-g>` cancels the current operation and goes back to the main event
+  loop, this provides an escape hatch when Kakoune seems to hang due to
+  a costly operation
+
+* `show-matching -previous` highlighter will fall back onto the character
+  preceeding the cursor
+
+== Kakoune 2022.10.31
+
+* `complete-command` (See <<commands#configuring-command-completion,`:doc commands configuring-command-completion`>>)
+
+* `p`, `P`, `!` and `<a-!>` commands now select the inserted text
+
+* `x` now just extends the selection to contain full lines (as `<a-x>` did)
+  `<a-x>` trims partial lines from the selection (as `<a-X>` did)
+
+* User mappings is now bound to `<space>` while keeping/removing main selection
+  moved to `,` and `<a-,>`
+
+* Prompt history registers `%reg{colon}`, `%reg{slash}` and `%reg{pipe}` now
+  have reverse chronological order
+
+* Executing user mode mappings no longer adds to prompt history registers.
 
 == Kakoune 2021.11.07
 

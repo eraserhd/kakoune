@@ -2,12 +2,13 @@
 #define display_buffer_hh_INCLUDED
 
 #include "face.hh"
-#include "hash.hh"
 #include "coord.hh"
 #include "range.hh"
 #include "string.hh"
 #include "vector.hh"
 #include "hash_map.hh"
+
+#include <algorithm>
 
 namespace Kakoune
 {
@@ -24,8 +25,11 @@ struct DisplayAtom : public UseMemoryDomain<MemoryDomain::Display>
 public:
     enum Type { Range, ReplacedRange, Text };
 
-    DisplayAtom(const Buffer& buffer, BufferCoord begin, BufferCoord end)
-        : m_type(Range), m_buffer(&buffer), m_range{begin, end} {}
+    DisplayAtom(const Buffer& buffer, BufferRange range, Face face = {})
+        : face(face), m_type(Range), m_buffer(&buffer), m_range{range} {}
+
+    DisplayAtom(const Buffer& buffer, BufferRange range, String str, Face face = {})
+        : face(face), m_type(ReplacedRange), m_buffer(&buffer), m_range{range}, m_text{std::move(str)} {}
 
     DisplayAtom(String str, Face face)
         : face(face), m_type(Text), m_text(std::move(str)) {}
@@ -35,6 +39,7 @@ public:
 
     StringView content() const;
     ColumnCount length() const;
+    bool empty() const;
 
     const BufferCoord& begin() const
     {
@@ -50,8 +55,8 @@ public:
 
     void replace(String text)
     {
-        kak_assert(m_type == Range);
-        m_type = ReplacedRange;
+        if (m_type == Range)
+            m_type = ReplacedRange;
         m_text = std::move(text);
     }
 
@@ -71,8 +76,8 @@ public:
 
     Type type() const { return m_type; }
 
-    void trim_begin(ColumnCount count);
-    void trim_end(ColumnCount count);
+    ColumnCount trim_begin(ColumnCount count);
+    ColumnCount trim_end_to_length(ColumnCount count);
 
     bool operator==(const DisplayAtom& other) const
     {
@@ -80,7 +85,6 @@ public:
                content() == other.content();
     }
 
-public:
     Face face;
 
 private:
@@ -131,26 +135,37 @@ public:
     iterator insert(iterator it, DisplayAtom atom);
 
     template<typename It>
-    iterator insert(iterator it, It beg, It end)
+    iterator insert(iterator pos, It beg, It end)
     {
-        auto res = m_atoms.insert(it, beg, end);
-        compute_range();
-        return res;
+        auto has_buffer_range = [](const DisplayAtom& atom) { return atom.has_buffer_range(); };
+        auto had_range = any_of(*this, has_buffer_range);
+        if (auto first = std::find_if(beg, end, has_buffer_range); first != end)
+        {
+            auto& last = *std::find_if(std::reverse_iterator(end), std::reverse_iterator(first), has_buffer_range);
+            m_range.begin = had_range ? std::min(m_range.begin, (*first).begin()) : (*first).begin();
+            m_range.end = had_range ? std::max(m_range.end, last.end()) : last.end();
+        }
+        return m_atoms.insert(pos, beg, end);
     }
 
+    DisplayLine extract(iterator beg, iterator end);
     iterator erase(iterator beg, iterator end);
-    void push_back(DisplayAtom atom);
+    DisplayAtom& push_back(DisplayAtom atom);
 
-    // remove first_col from the begining of the line, and make sure
+    // remove front from the begining of the line, and make sure
     // the line is less that col_count character
-    bool trim(ColumnCount first_col, ColumnCount col_count);
+    bool trim(ColumnCount front, ColumnCount col_count);
+
+    // remove front from the begining of the line + first_col, and make sure
+    // the line is less that col_count character
+    bool trim_from(ColumnCount first_col, ColumnCount front, ColumnCount col_count);
 
     // Merge together consecutive atoms sharing the same display attributes
     void optimize();
 private:
-    void compute_range();
+    void compute_range(bool preserve_if_no_atoms = false);
     BufferRange m_range = { { INT_MAX, INT_MAX }, { INT_MIN, INT_MIN } };
-    AtomList  m_atoms;
+    AtomList m_atoms;
 };
 
 using DisplayLineList = Vector<DisplayLine>;

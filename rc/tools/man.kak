@@ -14,7 +14,7 @@ hook -group man-highlight global WinSetOption filetype=man %{
     # References to other manpages
     add-highlighter window/man-highlight/ regex [-a-zA-Z0-9_.]+\([a-z0-9]+\) 0:header
 
-    map window normal <ret> ': man-jump<ret>'
+    map window normal <ret> :man-jump<ret>
 
     hook -once -always window WinSetOption filetype=.* %{
       remove-highlighter window/man-highlight
@@ -63,7 +63,14 @@ define-command -hidden -params ..3 man-impl %{ evaluate-commands %sh{
 
 define-command -params ..1 \
     -shell-script-candidates %{
-        find /usr/share/man/ $(printf %s "${MANPATH}" | sed 's/:/ /') -name '*.[1-8]*' | sed 's,^.*/\(.*\)\.\([1-8][a-zA-Z]*\).*$,\1(\2),'
+        if command -v manpath >/dev/null; then
+            # if MANPATH already exists, manpath will print a warning and use the value
+            MANPATH="$(manpath 2>/dev/null)"
+        fi
+        find /usr/share/man/ $(printf %s "${MANPATH}" |
+            sed 's/:/ /g') -name '*.[1-9]*' |
+            sed 's,^.*/\(.*\)\.\([1-9][a-zA-Z]*\).*$,\1(\2),' |
+            awk '!x[$0]++' # remove duplicates
     } \
     -docstring %{
         man [<page>]: manpage viewer wrapper
@@ -74,7 +81,7 @@ define-command -params ..1 \
 
     ## The completion suggestions display the page number, strip them if present
     case "${subject}" in
-        *\([1-8]*\))
+        *\([1-9]*\))
             pagenum="${subject##*\(}"
             pagenum="${pagenum%\)}"
             subject="${subject%%\(*}"
@@ -107,7 +114,7 @@ declare-option -hidden regex man_link2 \
 
 # Define a useful command sequence for searching a given regex
 # and a given sequence of search keys.
-define-command man-search -params 2 %{
+define-command -hidden man-search -params 2 %{
     set-register / %arg[1]
     try %{
         execute-keys %arg[2]
@@ -122,26 +129,16 @@ man-link-next %{ man-search %opt[man_link2] n }
 define-command -docstring 'Go to previous man page link' \
 man-link-prev %{ man-search %opt[man_link2] <a-n> }
 
-# Expand backward and forward, and then try to search for a man page link
-define-command man-link-here %{ evaluate-commands -save-regs / %{
-  man-search %opt[man_link2] '<a-?>\b\w<ret><a-;>?\)<ret>'
-}} -hidden
-
-# Search current selection for a man page link
-define-command man-link %{ evaluate-commands -save-regs / %{
-  man-search %opt[man_link1] s<ret>
-}} -hidden
-
 define-command -docstring 'Try to jump to a man page' \
 man-jump %{
-  try %{ man-link } catch %{ man-link-here } catch %{ fail 'Not a valid man page link' }
+  try %{ execute-keys <a-a><a-w> s %opt[man_link1] <ret> } catch %{ fail 'Not a valid man page link' }
   try %{ man } catch %{ fail 'No man page link to follow' }
 }
 
 # Suggested keymaps for a user mode
 declare-user-mode man
 
-map global man 'g' -docstring 'Jump to a man page using selected man page link' ': man-jump<ret>'
-map global man 'j' -docstring 'Go to next man page link'                        ': man-link-next<ret>'
-map global man 'k' -docstring 'Go to previous man page link'                    ': man-link-prev<ret>'
-map global man 'm' -docstring 'Look up a man page'                              ':man<space>'
+map global man 'g' -docstring 'Jump to a man page using selected man page link' :man-jump<ret>
+map global man 'j' -docstring 'Go to next man page link'                        :man-link-next<ret>
+map global man 'k' -docstring 'Go to previous man page link'                    :man-link-prev<ret>
+map global man 'm' -docstring 'Look up a man page'                              :man<space>

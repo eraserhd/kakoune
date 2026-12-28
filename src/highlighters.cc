@@ -2,6 +2,7 @@
 
 #include "assert.hh"
 #include "buffer_utils.hh"
+#include "debug.hh"
 #include "changes.hh"
 #include "command_manager.hh"
 #include "context.hh"
@@ -9,6 +10,7 @@
 #include "face_registry.hh"
 #include "highlighter_group.hh"
 #include "line_modification.hh"
+#include "option_manager.hh"
 #include "option_types.hh"
 #include "parameters_parser.hh"
 #include "ranges.hh"
@@ -18,6 +20,7 @@
 #include "utf8.hh"
 #include "utf8_iterator.hh"
 #include "window.hh"
+#include "unicode.hh"
 
 #include <cstdio>
 #include <limits>
@@ -25,10 +28,8 @@
 namespace Kakoune
 {
 
-using Utf8Iterator = utf8::iterator<BufferIterator>;
-
 template<typename Func>
-std::unique_ptr<Highlighter> make_highlighter(Func func, HighlightPass pass = HighlightPass::Colorize)
+UniquePtr<Highlighter> make_highlighter(Func func, HighlightPass pass = HighlightPass::Colorize)
 {
     struct SimpleHighlighter : public Highlighter
     {
@@ -42,7 +43,7 @@ std::unique_ptr<Highlighter> make_highlighter(Func func, HighlightPass pass = Hi
         }
         Func m_func;
     };
-    return std::make_unique<SimpleHighlighter>(std::move(func), pass);
+    return make_unique_ptr<SimpleHighlighter>(std::move(func), pass);
 }
 
 template<typename T>
@@ -123,95 +124,7 @@ void replace_range(DisplayBuffer& display_buffer,
         first_it = --lines.erase(first_it+1, last_it);
     }
 
-    func(*first_it, first_atom_it);
-}
-
-void apply_highlighter(HighlightContext context,
-                       DisplayBuffer& display_buffer,
-                       BufferCoord begin, BufferCoord end,
-                       Highlighter& highlighter)
-{
-    if (begin == end)
-        return;
-
-    using LineIterator = DisplayLineList::iterator;
-    LineIterator first_line;
-    Vector<size_t> insert_idx;
-    auto line_end = display_buffer.lines().end();
-
-    DisplayBuffer region_display;
-    auto& region_lines = region_display.lines();
-    for (auto line_it = display_buffer.lines().begin(); line_it != line_end; ++line_it)
-    {
-        auto& line = *line_it;
-        auto& range = line.range();
-        if (range.end <= begin or end <= range.begin)
-            continue;
-
-        if (region_lines.empty())
-            first_line = line_it;
-
-        if (range.begin < begin or range.end > end)
-        {
-            size_t beg_idx = 0;
-            size_t end_idx = line.atoms().size();
-
-            for (auto atom_it = line.begin(); atom_it != line.end(); ++atom_it)
-            {
-                if (not atom_it->has_buffer_range() or end <= atom_it->begin() or begin >= atom_it->end())
-                    continue;
-
-                bool is_replaced = atom_it->type() == DisplayAtom::ReplacedRange;
-                if (atom_it->begin() <= begin)
-                {
-                    if (is_replaced or atom_it->begin() == begin)
-                        beg_idx = atom_it - line.begin();
-                    else
-                    {
-                        atom_it = ++line.split(atom_it, begin);
-                        beg_idx = atom_it - line.begin();
-                        ++end_idx;
-                    }
-                }
-
-                if (atom_it->end() >= end)
-                {
-                    if (is_replaced or atom_it->end() == end)
-                        end_idx = atom_it - line.begin() + 1;
-                    else
-                    {
-                        atom_it = ++line.split(atom_it, end);
-                        end_idx = atom_it - line.begin();
-                    }
-                }
-            }
-            region_lines.emplace_back();
-            std::move(line.begin() + beg_idx, line.begin() + end_idx,
-                      std::back_inserter(region_lines.back()));
-            auto it = line.erase(line.begin() + beg_idx, line.begin() + end_idx);
-            insert_idx.push_back(it - line.begin());
-        }
-        else
-        {
-            insert_idx.push_back(0);
-            region_lines.push_back(std::move(line));
-        }
-    }
-
-    if (region_display.lines().empty())
-        return;
-
-    region_display.compute_range();
-    highlighter.highlight(context, region_display, {begin, end});
-
-    for (size_t i = 0; i < region_lines.size(); ++i)
-    {
-        auto& line = *(first_line + i);
-        auto pos = line.begin() + insert_idx[i];
-        for (auto& atom : region_lines[i])
-            pos = ++line.insert(pos, std::move(atom));
-    }
-    display_buffer.compute_range();
+    func(lines, first_it, first_atom_it);
 }
 
 auto apply_face = [](const Face& face)
@@ -225,18 +138,17 @@ const HighlighterDesc fill_desc = {
     "Fill the whole highlighted range with the given face",
     {}
 };
-static std::unique_ptr<Highlighter> create_fill_highlighter(HighlighterParameters params, Highlighter*)
+static UniquePtr<Highlighter> create_fill_highlighter(HighlighterParameters params, Highlighter*)
 {
     if (params.size() != 1)
         throw runtime_error("wrong parameter count");
 
-    const String& facespec = params[0];
-    auto func = [facespec](HighlightContext context, DisplayBuffer& display_buffer, BufferRange range)
-    {
-        highlight_range(display_buffer, range.begin, range.end, false,
-                        apply_face(context.context.faces()[facespec]));
-    };
-    return make_highlighter(std::move(func));
+    return make_highlighter(
+        [spec=parse_face(params[0])](HighlightContext context, DisplayBuffer& display_buffer,
+                                     BufferRange range) {
+            highlight_range(display_buffer, range.begin, range.end, false,
+                            apply_face(context.context.faces()[spec]));
+        });
 }
 
 template<typename T>
@@ -255,7 +167,7 @@ private:
     ValueId m_id;
 };
 
-using FacesSpec = Vector<std::pair<size_t, String>, MemoryDomain::Highlight>;
+using FacesSpec = Vector<std::pair<size_t, FaceSpec>, MemoryDomain::Highlight>;
 
 const HighlighterDesc regex_desc = {
     "Parameters: <regex> <capture num>:<face> <capture num>:<face>...\n"
@@ -284,7 +196,7 @@ public:
             return;
 
         const auto faces = m_faces | transform([&faces = context.context.faces()](auto&& spec) {
-                return spec.second.empty() ? Face{} : faces[spec.second];
+                return faces[spec.second];
             }) | gather<Vector<Face>>();
 
         const auto& matches = get_matches(context.context.buffer(), display_buffer.range(), range);
@@ -309,7 +221,7 @@ public:
         ++m_regex_version;
     }
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         if (params.size() < 2)
             throw runtime_error("wrong parameter count");
@@ -329,10 +241,10 @@ public:
             if (capture < 0)
                 throw runtime_error(format("capture name {} is neither a capture index, nor an existing capture name",
                                            capture_name));
-            faces.emplace_back(capture, String{colon+1, spec.end()});
+            faces.emplace_back(capture, parse_face({colon+1, spec.end()}));
         }
 
-        return std::make_unique<RegexHighlighter>(std::move(re), std::move(faces));
+        return make_unique_ptr<RegexHighlighter>(std::move(re), std::move(faces));
     }
 
 private:
@@ -359,11 +271,9 @@ private:
             return;
 
         std::sort(m_faces.begin(), m_faces.end(),
-                  [](const std::pair<size_t, String>& lhs,
-                     const std::pair<size_t, String>& rhs)
-                  { return lhs.first < rhs.first; });
+                  [](auto&& lhs, auto&& rhs) { return lhs.first < rhs.first; });
         if (m_faces[0].first != 0)
-            m_faces.emplace(m_faces.begin(), 0, String{});
+            m_faces.emplace(m_faces.begin(), 0, FaceSpec{});
     }
 
     void add_matches(const Buffer& buffer, MatchList& matches, BufferRange range)
@@ -457,16 +367,16 @@ template<typename RegexGetter, typename FaceGetter>
 class DynamicRegexHighlighter : public Highlighter
 {
 public:
-    DynamicRegexHighlighter(RegexGetter regex_getter, FaceGetter face_getter)
+    DynamicRegexHighlighter(RegexGetter get_regex, FaceGetter resolve_faces)
       : Highlighter{HighlightPass::Colorize},
-        m_regex_getter(std::move(regex_getter)),
-        m_face_getter(std::move(face_getter)),
+        m_get_regex(std::move(get_regex)),
+        m_resolve_faces(std::move(resolve_faces)),
         m_highlighter(Regex{}, FacesSpec{}) {}
 
     void do_highlight(HighlightContext context, DisplayBuffer& display_buffer, BufferRange range) override
     {
-        Regex regex = m_regex_getter(context.context);
-        FacesSpec face = regex.empty() ? FacesSpec{} : m_face_getter(context.context, regex);
+        Regex regex = m_get_regex(context.context);
+        FacesSpec face = regex.empty() ? FacesSpec{} : m_resolve_faces(regex);
         if (regex != m_last_regex or face != m_last_face)
         {
             m_last_regex = std::move(regex);
@@ -480,10 +390,10 @@ public:
 
 private:
     Regex       m_last_regex;
-    RegexGetter m_regex_getter;
+    RegexGetter m_get_regex;
 
     FacesSpec   m_last_face;
-    FaceGetter  m_face_getter;
+    FaceGetter  m_resolve_faces;
 
     RegexHighlighter m_highlighter;
 };
@@ -493,27 +403,27 @@ const HighlighterDesc dynamic_regex_desc = {
     "Evaluate expression at every redraw to gather a regex",
     {}
 };
-std::unique_ptr<Highlighter> create_dynamic_regex_highlighter(HighlighterParameters params, Highlighter*)
+UniquePtr<Highlighter> create_dynamic_regex_highlighter(HighlighterParameters params, Highlighter*)
 {
     if (params.size() < 2)
         throw runtime_error("wrong parameter count");
 
-    Vector<std::pair<String, String>> faces;
+    Vector<std::pair<String, FaceSpec>> faces;
     for (auto& spec : params.subrange(1))
     {
         auto colon = find(spec, ':');
         if (colon == spec.end())
             throw runtime_error("wrong face spec: '" + spec +
                                  "' expected <capture>:<facespec>");
-        faces.emplace_back(String{spec.begin(), colon}, String{colon+1, spec.end()});
+        faces.emplace_back(String{spec.begin(), colon}, parse_face({colon+1, spec.end()}));
     }
 
-    auto make_hl = [](auto& regex_getter, auto& face_getter) {
-        return std::make_unique<DynamicRegexHighlighter<std::remove_cvref_t<decltype(regex_getter)>,
-                                                        std::remove_cvref_t<decltype(face_getter)>>>(
-            std::move(regex_getter), std::move(face_getter));
+    auto make_hl = [](auto& get_regex, auto& resolve_faces) {
+        return make_unique_ptr<DynamicRegexHighlighter<std::remove_cvref_t<decltype(get_regex)>,
+                                                        std::remove_cvref_t<decltype(resolve_faces)>>>(
+            std::move(get_regex), std::move(resolve_faces));
     };
-    auto get_face = [faces=std::move(faces)](const Context& context, const Regex& regex){
+    auto resolve_faces = [faces=std::move(faces)](const Regex& regex){
         FacesSpec spec;
         for (auto& face : faces)
         {
@@ -527,7 +437,7 @@ std::unique_ptr<Highlighter> create_dynamic_regex_highlighter(HighlighterParamet
                                              face.first));
                 return FacesSpec{};
             }
-            spec.emplace_back(capture, face.second);
+            spec.emplace_back(capture, std::move(face.second));
         }
         return spec;
     };
@@ -540,7 +450,7 @@ std::unique_ptr<Highlighter> create_dynamic_regex_highlighter(HighlighterParamet
         auto get_regex = [option_name = token->content](const Context& context) {
             return context.options()[option_name].get<Regex>();
         };
-        return make_hl(get_regex, get_face);
+        return make_hl(get_regex, resolve_faces);
     }
 
     auto get_regex = [expr = params[0]](const Context& context){
@@ -555,7 +465,7 @@ std::unique_ptr<Highlighter> create_dynamic_regex_highlighter(HighlighterParamet
             return Regex{};
         }
     };
-    return make_hl(get_regex, get_face);
+    return make_hl(get_regex, resolve_faces);
 }
 
 const HighlighterDesc line_desc = {
@@ -563,12 +473,12 @@ const HighlighterDesc line_desc = {
     "Highlight the line given by evaluating <value string> with <face>",
     {}
 };
-std::unique_ptr<Highlighter> create_line_highlighter(HighlighterParameters params, Highlighter*)
+UniquePtr<Highlighter> create_line_highlighter(HighlighterParameters params, Highlighter*)
 {
     if (params.size() != 2)
         throw runtime_error("wrong parameter count");
 
-    auto func = [line_expr=params[0], facespec=params[1]]
+    auto func = [line_expr=params[0], facespec=parse_face(params[1])]
                 (HighlightContext context, DisplayBuffer& display_buffer, BufferRange)
     {
         LineCount line = -1;
@@ -596,31 +506,39 @@ std::unique_ptr<Highlighter> create_line_highlighter(HighlighterParameters param
         for (auto& atom : *it)
         {
             column += atom.length();
-            if (!atom.has_buffer_range())
-                continue;
-
-            kak_assert(atom.begin().line == line);
+            if (atom.has_buffer_range() and atom.begin().line != line)
+                break;
             apply_face(face)(atom);
         }
         const ColumnCount remaining = context.context.window().dimensions().column - column;
         if (remaining > 0)
-            it->push_back({ String{' ', remaining}, face });
+            it->push_back({String{' ', remaining}, face});
     };
 
     return make_highlighter(std::move(func));
 }
 
 const HighlighterDesc column_desc = {
-    "Parameters: <value string> <face>\n"
-    "Highlight the column given by evaluating <value string> with <face>",
-    {}
+    "Parameters: [-ruler <character>] <column> <face>\n"
+    "Highlight the column <column> with <face>",
+    {
+        { { "ruler", { ArgCompleter{}, "replace empty or whitespace cells with the given character. When provided, <face> is not applied to non-empty cells" } } },
+        ParameterDesc::Flags::None, 2, 2
+    },
 };
-std::unique_ptr<Highlighter> create_column_highlighter(HighlighterParameters params, Highlighter*)
+UniquePtr<Highlighter> create_column_highlighter(HighlighterParameters params, Highlighter*)
 {
-    if (params.size() != 2)
-        throw runtime_error("wrong parameter count");
+    ParametersParser parser{params, column_desc.params};
 
-    auto func = [col_expr=params[0], facespec=params[1]]
+    auto positionals = parser.positionals_from(0);
+
+    auto ruler = parser.get_switch("ruler");
+    bool highlight_non_blank = not (bool)ruler;
+    auto col_char = ruler.value_or(" ").str();
+    if (col_char.char_length() > 1)
+        throw runtime_error("-ruler expects a single character");
+
+    auto func = [col_expr=positionals[0], facespec=parse_face(positionals[1]), highlight_non_blank, col_char]
                 (HighlightContext context, DisplayBuffer& display_buffer, BufferRange)
     {
         ColumnCount column = -1;
@@ -638,17 +556,15 @@ std::unique_ptr<Highlighter> create_column_highlighter(HighlighterParameters par
             return;
 
         const auto face = context.context.faces()[facespec];
-        const auto win_column = context.setup.window_pos.column;
-        const auto target_col = column - win_column;
-        if (target_col < 0 or target_col >= context.setup.window_range.column)
+        if (column < context.setup.first_column or column >= context.setup.first_column + context.context.window().dimensions().column)
             return;
 
+        column += context.setup.widget_columns - context.setup.first_column;
         for (auto& line : display_buffer.lines())
         {
-            auto remaining_col = target_col;
+            auto remaining_col = column;
             bool found = false;
-            auto first_buf = find_if(line, [](auto& atom) { return atom.has_buffer_range(); });
-            for (auto atom_it = first_buf; atom_it != line.end(); ++atom_it)
+            for (auto atom_it = line.begin(); atom_it != line.end(); ++atom_it)
             {
                 const auto atom_len = atom_it->length();
                 if (remaining_col < atom_len)
@@ -657,7 +573,13 @@ std::unique_ptr<Highlighter> create_column_highlighter(HighlighterParameters par
                         atom_it = ++line.split(atom_it, remaining_col);
                     if (atom_it->length() > 1)
                         atom_it = line.split(atom_it, 1_col);
-                    atom_it->face = merge_faces(atom_it->face, face);
+                    if (highlight_non_blank)
+                        atom_it->face = merge_faces(atom_it->face, face);
+                    else if (is_blank(atom_it->content()[0]))
+                    {
+                        atom_it->replace(col_char);
+                        atom_it->face = merge_faces(atom_it->face, face);
+                    }
                     found = true;
                     break;
                 }
@@ -667,8 +589,8 @@ std::unique_ptr<Highlighter> create_column_highlighter(HighlighterParameters par
                 continue;
 
             if (remaining_col > 0)
-                line.push_back({String{' ', remaining_col}, {}});
-            line.push_back({" ", face});
+                line.push_back({String{' ', remaining_col}, Face{}});
+            line.push_back({col_char, face});
         }
     };
 
@@ -679,10 +601,10 @@ const HighlighterDesc wrap_desc = {
     "Parameters: [-word] [-indent] [-width <max_width>] [-marker <marker_text>]\n"
     "Wrap lines to window width",
     { {
-        { "word",   { false, "wrap at word boundaries instead of codepoint boundaries" } },
-        { "indent", { false, "preserve line indentation of the wrapped line" } },
-        { "width",  { true, "wrap at the given column instead of the window's width" } },
-        { "marker", { true, "insert the given text at the beginning of the wrapped line" } }, },
+        { "word",   { {}, "wrap at word boundaries instead of codepoint boundaries" } },
+        { "indent", { {}, "preserve line indentation of the wrapped line" } },
+        { "width",  { ArgCompleter{}, "wrap at the given column instead of the window's width" } },
+        { "marker", { ArgCompleter{}, "insert the given text at the beginning of the wrapped line" } }, },
         ParameterDesc::Flags::None, 0, 0
     }
 };
@@ -695,80 +617,52 @@ struct WrapHighlighter : Highlighter
 
     static constexpr StringView ms_id = "wrap";
 
-    struct SplitPos{ ByteCount byte; ColumnCount column; };
+    struct SplitPos{ DisplayLine::iterator atom_it; ByteCount byte; ColumnCount column; };
 
     void do_highlight(HighlightContext context, DisplayBuffer& display_buffer, BufferRange) override
     {
         if (contains(context.disabled_ids, ms_id))
             return;
 
-        const ColumnCount wrap_column = std::min(m_max_width, context.setup.window_range.column);
+        const ColumnCount wrap_column = std::min(m_max_width, context.context.window().dimensions().column - context.setup.widget_columns);
         if (wrap_column <= 0)
             return;
 
         const Buffer& buffer = context.context.buffer();
-        const auto& cursor = context.context.selections().main().cursor();
         const int tabstop = context.context.options()["tabstop"].get<int>();
-        const LineCount win_height = context.context.window().dimensions().line;
         const ColumnCount marker_len = zero_if_greater(m_marker.column_length(), wrap_column);
         const Face face_marker = context.context.faces()["WrapMarker"];
         for (auto it = display_buffer.lines().begin();
              it != display_buffer.lines().end(); ++it)
         {
-            const LineCount buf_line = it->range().begin.line;
-            const ByteCount line_length = buffer[buf_line].length();
             const ColumnCount indent = m_preserve_indent ?
-                zero_if_greater(line_indent(buffer, tabstop, buf_line), wrap_column) : 0_col;
+                zero_if_greater(line_indent(buffer, tabstop, it->range().begin.line), wrap_column) : 0_col;
             const ColumnCount prefix_len = std::max(marker_len, indent);
 
-            auto pos = next_split_pos(buffer, wrap_column, prefix_len, tabstop, buf_line, {0, 0});
-            if (pos.byte == line_length)
-                continue;
-
-            for (auto atom_it = it->begin();
-                 pos.byte != line_length and atom_it != it->end(); )
+            SplitPos pos{it->begin(), 0, 0}; ;
+            while (next_split_pos(pos, it->end(), wrap_column, prefix_len))
             {
-                const BufferCoord coord{buf_line, pos.byte};
-                if (!atom_it->has_buffer_range() or
-                    coord < atom_it->begin() or coord >= atom_it->end())
-                {
-                    ++atom_it;
-                    continue;
-                }
-
                 auto& line = *it;
 
-                if (coord > atom_it->begin())
-                    atom_it = ++line.split(atom_it, coord);
+                if (pos.byte > 0)
+                    pos.atom_it = ++line.split(pos.atom_it, pos.atom_it->begin() + BufferCoord{0, pos.byte});
 
-                DisplayLine new_line{ AtomList{ atom_it, line.end() } };
-                line.erase(atom_it, line.end());
+                auto coord = pos.atom_it->begin();
+                DisplayLine new_line{AtomList{std::make_move_iterator(pos.atom_it), std::make_move_iterator(line.end())}};
+                line.erase(pos.atom_it, line.end());
+                auto next_atom_it = new_line.begin();
 
                 if (marker_len != 0)
-                    new_line.insert(new_line.begin(), {m_marker, face_marker});
+                    next_atom_it = ++new_line.insert(new_line.begin(), {m_marker, face_marker});
                 if (indent > marker_len)
                 {
-                    auto it = new_line.insert(new_line.begin() + (marker_len > 0), {buffer, coord, coord});
-                    it->replace(String{' ', indent - marker_len});
+                    next_atom_it = new_line.insert(next_atom_it, {buffer, {coord, coord}});
+                    next_atom_it->replace(String{' ', indent - marker_len});
+                    ++next_atom_it;
                 }
 
-                if (it+1 - display_buffer.lines().begin() == win_height)
-                {
-                    if (cursor >= new_line.range().begin) // strip first lines if cursor is not visible
-                    {
-                        display_buffer.lines().erase(display_buffer.lines().begin(), display_buffer.lines().begin()+1);
-                        --it;
-                    }
-                    else
-                    {
-                        display_buffer.lines().erase(it+1, display_buffer.lines().end());
-                        return;
-                    }
-                }
-                it = display_buffer.lines().insert(it+1, new_line);
-
-                pos = next_split_pos(buffer, wrap_column - prefix_len, prefix_len, tabstop, buf_line, pos);
-                atom_it = it->begin();
+                it = display_buffer.lines().insert(it+1, std::move(new_line));
+                pos = SplitPos{next_atom_it, 0, std::max(marker_len, indent)};
             }
         }
     }
@@ -778,85 +672,13 @@ struct WrapHighlighter : Highlighter
         if (contains(context.disabled_ids, ms_id))
             return;
 
-        const ColumnCount wrap_column = std::min(setup.window_range.column, m_max_width);
+        const ColumnCount wrap_column = std::min(m_max_width, context.context.window().dimensions().column - setup.widget_columns);
         if (wrap_column <= 0)
             return;
 
-        const Buffer& buffer = context.context.buffer();
-        const auto& cursor = context.context.selections().main().cursor();
-        const int tabstop = context.context.options()["tabstop"].get<int>();
-
-        auto line_wrap_count = [&](LineCount line, ColumnCount prefix_len) {
-            LineCount count = 0;
-            const ByteCount line_length = buffer[line].length();
-            SplitPos pos{0, 0};
-            while (true)
-            {
-                pos = next_split_pos(buffer, wrap_column - (pos.byte == 0 ? 0_col : prefix_len),
-                                     prefix_len, tabstop, line, pos);
-                if (pos.byte == line_length)
-                    break;
-                ++count;
-            }
-            return count;
-        };
-
-        const auto win_height = context.context.window().dimensions().line;
-
         // Disable horizontal scrolling when using a WrapHighlighter
-        setup.window_pos.column = 0;
-        setup.window_range.line = 0;
+        setup.first_column = 0;
         setup.scroll_offset.column = 0;
-        setup.full_lines = true;
-
-        const ColumnCount marker_len = zero_if_greater(m_marker.column_length(), wrap_column);
-
-        for (auto buf_line = setup.window_pos.line, win_line = 0_line;
-             win_line < win_height or buf_line <= cursor.line;
-             ++buf_line, ++setup.window_range.line)
-        {
-            if (buf_line >= buffer.line_count())
-                break;
-
-            const ColumnCount indent = m_preserve_indent ?
-                zero_if_greater(line_indent(buffer, tabstop, buf_line), wrap_column) : 0_col;
-            const ColumnCount prefix_len = std::max(marker_len, indent);
-
-            if (buf_line == cursor.line)
-            {
-                SplitPos pos{0, 0};
-                for (LineCount count = 0; true; ++count)
-                {
-                    auto next_pos = next_split_pos(buffer, wrap_column - (pos.byte != 0 ? prefix_len : 0_col),
-                                                   prefix_len, tabstop, buf_line, pos);
-                    if (next_pos.byte > cursor.column)
-                    {
-                        setup.cursor_pos = DisplayCoord{
-                            win_line + count,
-                            get_column(buffer, tabstop, cursor) -
-                            pos.column + (pos.byte != 0 ? indent : 0_col)
-                        };
-                        break;
-                    }
-                    pos = next_pos;
-                }
-                kak_assert(setup.cursor_pos.column >= 0 and setup.cursor_pos.column < setup.window_range.column);
-            }
-            const auto wrap_count = line_wrap_count(buf_line, prefix_len);
-            win_line += wrap_count + 1;
-
-            // scroll window to keep cursor visible, and update range as lines gets removed
-            while (buf_line >= cursor.line and setup.window_pos.line < cursor.line and
-                   setup.cursor_pos.line + setup.scroll_offset.line >= win_height)
-            {
-                auto remove_count = 1 + line_wrap_count(setup.window_pos.line, indent);
-                ++setup.window_pos.line;
-                --setup.window_range.line;
-                setup.cursor_pos.line -= std::min(win_height, remove_count);
-                win_line -= remove_count;
-                kak_assert(setup.cursor_pos.line >= 0);
-            }
-        }
     }
 
     void fill_unique_ids(Vector<StringView>& unique_ids) const override
@@ -864,79 +686,93 @@ struct WrapHighlighter : Highlighter
         unique_ids.push_back(ms_id);
     }
 
-    SplitPos next_split_pos(const Buffer& buffer,  ColumnCount wrap_column, ColumnCount prefix_len,
-                            int tabstop, LineCount line, SplitPos current) const
+    bool next_split_pos(SplitPos& pos, DisplayLine::iterator line_end,
+                        ColumnCount wrap_column, ColumnCount prefix_len) const
     {
-        const ColumnCount target_column = current.column + wrap_column;
-        StringView content = buffer[line];
+        SplitPos last_word_boundary{};
+        SplitPos last_WORD_boundary{};
 
-        SplitPos pos = current;
-        SplitPos last_word_boundary = {0, 0};
-        SplitPos last_WORD_boundary = {0, 0};
-
-        auto update_boundaries = [&](Codepoint cp) {
-            if (not m_word_wrap)
-                return;
-            if (!is_word<Word>(cp))
+        auto update_word_boundaries = [&](Codepoint cp) {
+            if (m_word_wrap and not is_word<Word>(cp))
                 last_word_boundary = pos;
-            if (!is_word<WORD>(cp))
+            if (m_word_wrap and not is_word<WORD>(cp))
                 last_WORD_boundary = pos;
         };
 
-        while (pos.byte < content.length() and pos.column < target_column)
+        if (pos.atom_it == line_end)
+            return false;
+
+        const ColumnCount start_column = pos.column;
+        if (pos.atom_it->type() != DisplayAtom::Range and
+            pos.column + pos.atom_it->length() >= wrap_column)
+            return ++pos.atom_it != line_end;
+
+        while (pos.atom_it != line_end and pos.column < wrap_column)
         {
-            if (content[pos.byte] == '\t')
+            auto content = pos.atom_it->content();
+            const char* it = &content[pos.byte];
+            const Codepoint cp = utf8::read_codepoint(it, content.end());
+            const ColumnCount width = codepoint_width(cp);
+            // the target column was in the char, which we still have to take if nothing
+            // else is on the line yet, else we would split in front of it forever
+            if (pos.column + width > wrap_column and pos.column > start_column)
             {
-                const ColumnCount next_column = (pos.column / tabstop + 1) * tabstop;
-                if (next_column > target_column and pos.byte != current.byte) // the target column was in the tab
-                    break;
-                pos.column = next_column;
-                ++pos.byte;
-                last_word_boundary = last_WORD_boundary = pos;
+                update_word_boundaries(cp);
+                break;
             }
-            else
+            pos.column += width;
+            pos.byte = (int)(it - content.begin());
+            update_word_boundaries(cp);
+            if (it == content.end())
             {
-                const char* it = &content[pos.byte];
-                const Codepoint cp = utf8::read_codepoint(it, content.end());
-                const ColumnCount width = codepoint_width(cp);
-                if (pos.column + width > target_column and pos.byte != current.byte) // the target column was in the char
-                {
-                    update_boundaries(cp);
-                    break;
-                }
-                pos.column += width;
-                pos.byte = (int)(it - content.begin());
-                update_boundaries(cp);
+                ++pos.atom_it;
+                pos.byte = 0;
+
+                if (pos.atom_it != line_end and pos.atom_it->type() != DisplayAtom::Range and
+                    pos.column + pos.atom_it->length() >= wrap_column)
+                    return true;
+
+                // Thanks to the pass ordering, atom boundary should always be reasonable word split points
+                last_word_boundary = pos;
+                last_WORD_boundary = pos;
             }
         }
+        if (pos.atom_it == line_end)
+            return false;
 
+        auto content = pos.atom_it->content();
         if (m_word_wrap and pos.byte < content.length())
         {
-            auto find_split_pos = [&](SplitPos start_pos, auto is_word) -> Optional<SplitPos> {
-                if (start_pos.byte == 0)
-                    return {};
+            auto find_split_pos = [&](SplitPos start_pos, auto is_word) {
+                if (start_pos.column == 0)
+                    return false;
                 const char* it = &content[pos.byte];
                 // split at current position if is a word boundary
                 if (not is_word(utf8::codepoint(it, content.end()), {'_'}))
-                    return pos;
+                    return true;
                 // split at last word boundary if the word is shorter than our wrapping width
                 ColumnCount word_length = pos.column - start_pos.column;
-                while (it != content.end() and word_length <= (wrap_column - prefix_len))
+                ColumnCount max_word_length = wrap_column - prefix_len;
+                while (it != content.end() and word_length <= max_word_length)
                 {
                     const Codepoint cp = utf8::read_codepoint(it, content.end());
                     if (not is_word(cp, {'_'}))
-                        return start_pos;
+                        break;
                     word_length += codepoint_width(cp);
                 }
-                return {};
+                if (word_length <= max_word_length)
+                {
+                    pos = start_pos;
+                    return true;
+                }
+                return false;
             };
-            if (auto split = find_split_pos(last_WORD_boundary, is_word<WORD>))
-                return *split;
-            if (auto split = find_split_pos(last_word_boundary, is_word<Word>))
-                return *split;
+            if (find_split_pos(last_WORD_boundary, is_word<WORD>) or
+                find_split_pos(last_word_boundary, is_word<Word>))
+                return true;
         }
 
-        return pos;
+        return true;
     }
 
     static ColumnCount line_indent(const Buffer& buffer, int tabstop, LineCount line)
@@ -948,13 +784,13 @@ struct WrapHighlighter : Highlighter
         return get_column(buffer, tabstop, {line, col});
     }
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         ParametersParser parser(params, wrap_desc.params);
         ColumnCount max_width = parser.get_switch("width").map(str_to_int)
             .value_or(std::numeric_limits<int>::max());
 
-        return std::make_unique<WrapHighlighter>(max_width, (bool)parser.get_switch("word"),
+        return make_unique_ptr<WrapHighlighter>(max_width, (bool)parser.get_switch("word"),
                                                  (bool)parser.get_switch("indent"),
                                                  parser.get_switch("marker").value_or("").str());
     }
@@ -967,42 +803,60 @@ struct WrapHighlighter : Highlighter
     const String m_marker;
 };
 
-constexpr StringView WrapHighlighter::ms_id;
-
 struct TabulationHighlighter : Highlighter
 {
-    TabulationHighlighter() : Highlighter{HighlightPass::Move} {}
+    TabulationHighlighter() : Highlighter{HighlightPass::Replace} {}
 
     void do_highlight(HighlightContext context, DisplayBuffer& display_buffer, BufferRange) override
     {
         const ColumnCount tabstop = context.context.options()["tabstop"].get<int>();
         const auto& buffer = context.context.buffer();
-        auto win_column = context.setup.window_pos.column;
         for (auto& line : display_buffer.lines())
         {
+            ColumnCount column = 0;
+            const char* line_data = nullptr;
+            const char* pos = nullptr;
             for (auto atom_it = line.begin(); atom_it != line.end(); ++atom_it)
             {
                 if (atom_it->type() != DisplayAtom::Range)
                     continue;
 
-                auto begin = get_iterator(buffer, atom_it->begin());
-                auto end = get_iterator(buffer, atom_it->end());
-                for (BufferIterator it = begin; it != end; ++it)
+                auto begin = atom_it->begin();
+                if (auto* atom_line_data = buffer[begin.line].data(); atom_line_data != line_data)
                 {
-                    if (*it == '\t')
-                    {
-                        if (it != begin)
-                            atom_it = ++line.split(atom_it, it.coord());
-                        if (it+1 != end)
-                            atom_it = line.split(atom_it, (it+1).coord());
+                    pos = line_data = atom_line_data;
+                    column = 0;
+                }
 
-                        const ColumnCount column = get_column(buffer, tabstop, it.coord());
-                        const ColumnCount count = tabstop - (column % tabstop) -
-                                                  std::max(win_column - column, 0_col);
-                        atom_it->replace(String{' ', count});
+                kak_assert(pos != nullptr and pos <= line_data + begin.column);
+                for (auto end = line_data + atom_it->end().column; pos != end; ++pos)
+                {
+                    const char* next_tab = std::find(pos, end, '\t');
+                    if (next_tab == end)
+                    {
+                        pos = end;
                         break;
                     }
+
+                    while (pos != next_tab)
+                        column += codepoint_width(utf8::read_codepoint(pos, next_tab));
+                    const ColumnCount tabwidth = tabstop - (column % tabstop);
+                    column += tabwidth;
+
+                    if (pos >= line_data + atom_it->begin().column)
+                    {
+                        if (pos != line_data + atom_it->begin().column)
+                            atom_it = ++line.split(atom_it, {begin.line, ByteCount(pos - line_data)});
+                        if (pos + 1 != end)
+                            atom_it = line.split(atom_it, {begin.line, ByteCount(pos + 1 - line_data)});
+
+                        atom_it->replace(String{' ', tabwidth});
+                        ++atom_it;
+                    }
                 }
+
+                if (atom_it == line.end())
+                    break;
             }
         }
     }
@@ -1018,58 +872,62 @@ struct TabulationHighlighter : Highlighter
         const ColumnCount tabstop = context.context.options()["tabstop"].get<int>();
         const ColumnCount column = get_column(buffer, tabstop, cursor);
         const ColumnCount width = tabstop - (column % tabstop);
-        const ColumnCount win_end = setup.window_pos.column + setup.window_range.column;
+        const ColumnCount win_end = setup.first_column + context.context.window().dimensions().column - setup.widget_columns;
         const ColumnCount offset = std::max(column + width - win_end, 0_col);
 
-        setup.window_pos.column += offset;
-        setup.cursor_pos.column -= offset;
+        setup.first_column += offset;
     }
 };
 
 const HighlighterDesc show_whitespace_desc = {
-    "Parameters: [-tab <separator>] [-tabpad <separator>] [-lf <separator>] [-spc <separator>] [-nbsp <separator>]\n"
+    "Parameters: [-tab <separator>] [-tabpad <separator>] [-lf <separator>] [-spc <separator>] [-nbsp <separator>] [-indent <separator>]\n"
     "Display whitespaces using symbols",
     { {
-        { "tab",    { true, "replace tabulations with the given character" } },
-        { "tabpad", { true, "append as many of the given character as is necessary to honor `tabstop`" } },
-        { "spc",    { true, "replace spaces with the given character" } },
-        { "lf",     { true, "replace line feeds with the given character" } },
-        { "nbsp",   { true, "replace non-breakable spaces with the given character" } } },
+        { "tab",    { ArgCompleter{}, "replace tabulations with the given character" } },
+        { "tabpad", { ArgCompleter{}, "append as many of the given character as is necessary to honor `tabstop`" } },
+        { "spc",    { ArgCompleter{}, "replace spaces with the given character" } },
+        { "lf",     { ArgCompleter{}, "replace line feeds with the given character" } },
+        { "nbsp",   { ArgCompleter{}, "replace non-breakable spaces with the given character" } },
+        { "indent", { ArgCompleter{}, "replace first space of every indent with the given character according to `indentwidth`" } },
+        { "only-trailing", { {}, "only highlighting trailing whitespaces" } } },
         ParameterDesc::Flags::None, 0, 0
     }
 };
 struct ShowWhitespacesHighlighter : Highlighter
 {
-    ShowWhitespacesHighlighter(String tab, String tabpad, String spc, String lf, String nbsp)
-      : Highlighter{HighlightPass::Move}, m_tab{std::move(tab)}, m_tabpad{std::move(tabpad)},
-        m_spc{std::move(spc)}, m_lf{std::move(lf)}, m_nbsp{std::move(nbsp)}
+    ShowWhitespacesHighlighter(String tab, String tabpad, String spc, String lf, String nbsp, String indent, bool only_trailing)
+      : Highlighter{HighlightPass::Replace}, m_tab{std::move(tab)}, m_tabpad{std::move(tabpad)},
+        m_spc{std::move(spc)}, m_lf{std::move(lf)}, m_nbsp{std::move(nbsp)}, m_indent{std::move(indent)}, m_only_trailing{std::move(only_trailing)}
     {}
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         ParametersParser parser(params, show_whitespace_desc.params);
 
+        bool only_trailing = (bool) parser.get_switch("only-trailing");
         auto get_param = [&](StringView param,  StringView fallback) {
             StringView value = parser.get_switch(param).value_or(fallback);
-            if (value.char_length() != 1)
-                throw runtime_error{format("-{} expects a single character parameter", param)};
+            if (value.char_length() > 1)
+                throw runtime_error{format("-{} expects a single character or empty parameter", param)};
             return value.str();
         };
 
-        return std::make_unique<ShowWhitespacesHighlighter>(
+        return make_unique_ptr<ShowWhitespacesHighlighter>(
             get_param("tab", "→"), get_param("tabpad", " "), get_param("spc", "·"),
-            get_param("lf", "¬"), get_param("nbsp", "⍽"));
+            get_param("lf", "¬"), get_param("nbsp", "⍽"), get_param("indent", "│"), only_trailing);
     }
 
 private:
     void do_highlight(HighlightContext context, DisplayBuffer& display_buffer, BufferRange) override
     {
         const int tabstop = context.context.options()["tabstop"].get<int>();
+        const int indentwidth = context.context.options()["indentwidth"].get<int>();
         auto whitespaceface = context.context.faces()["Whitespace"];
+        auto indentface = context.context.faces()["WhitespaceIndent"];
         const auto& buffer = context.context.buffer();
-        auto win_column = context.setup.window_pos.column;
         for (auto& line : display_buffer.lines())
         {
+            bool is_indentation = true;
             for (auto atom_it = line.begin(); atom_it != line.end(); ++atom_it)
             {
                 if (atom_it->type() != DisplayAtom::Range)
@@ -1077,64 +935,100 @@ private:
 
                 auto begin = get_iterator(buffer, atom_it->begin());
                 auto end = get_iterator(buffer, atom_it->end());
+                auto last_non_space = begin.coord();
+
+                auto is_whitespace = [](Codepoint cp) {
+                    return cp == '\t' or cp == ' ' or cp == '\n' or cp == 0xA0 or cp == 0x202F;
+                };
+
+                if(m_only_trailing)
+                {
+                    for (BufferIterator it = begin; it != end; )
+                    {
+                        if (not is_whitespace(utf8::read_codepoint(it, end)))
+                            last_non_space = it.coord();
+                    }
+                }
+
                 for (BufferIterator it = begin; it != end; )
                 {
                     auto coord = it.coord();
                     Codepoint cp = utf8::read_codepoint(it, end);
-                    if (cp == '\t' or cp == ' ' or cp == '\n' or cp == 0xA0 or cp == 0x202F)
+                    auto face = whitespaceface;
+                    if (is_whitespace(cp))
                     {
+                        if (m_only_trailing and it.coord() <= last_non_space)
+                            continue;
+
                         if (coord != begin.coord())
                             atom_it = ++line.split(atom_it, coord);
                         if (it != end)
                             atom_it = line.split(atom_it, it.coord());
 
-                        if (cp == '\t')
+                        if (cp == '\t' and not m_tab.empty() and not m_tabpad.empty())
                         {
                             const ColumnCount column = get_column(buffer, tabstop, coord);
-                            const ColumnCount count = tabstop - (column % tabstop) -
-                                                      std::max(win_column - column, 0_col);
+                            const ColumnCount count = tabstop - (column % tabstop);
                             atom_it->replace(m_tab + String(m_tabpad[(CharCount)0], count - m_tab.column_length()));
                         }
-                        else if (cp == ' ')
+                        else if (cp == ' ' and is_indentation and indentwidth > 0 and not m_indent.empty()) {
+                            const ColumnCount column = get_column(buffer, tabstop, coord);
+                            if (column % indentwidth == 0 and column != 0) {
+                                atom_it->replace(m_indent);
+                                face = indentface;
+                            }
+                            else {
+                                atom_it->replace(m_spc);
+                            }
+                        }
+                        else if (cp == ' ' and not m_spc.empty()) {
                             atom_it->replace(m_spc);
-                        else if (cp == '\n')
+                        }
+                        else if (cp == '\n' and not m_lf.empty())
                             atom_it->replace(m_lf);
-                        else if (cp == 0xA0 or cp == 0x202F)
+                        else if ((cp == 0xA0 or cp == 0x202F) and not m_nbsp.empty())
                             atom_it->replace(m_nbsp);
-                        atom_it->face = merge_faces(atom_it->face, whitespaceface);
+                        atom_it->face = merge_faces(atom_it->face, face);
                         break;
+                    }
+                    else
+                    {
+                        is_indentation = false;
                     }
                 }
             }
         }
     }
 
-    const String m_tab, m_tabpad, m_spc, m_lf, m_nbsp;
+    const String m_tab, m_tabpad, m_spc, m_lf, m_nbsp, m_indent;
+    const bool m_only_trailing;
 };
 
 const HighlighterDesc line_numbers_desc = {
     "Parameters: [-relative] [-hlcursor] [-separators <separator|separator:cursor|cursor:up:down>] [-min-digits <cols>]\n"
     "Display line numbers",
     { {
-        { "relative", { false, "show line numbers relative to the main cursor line" } },
-        { "separator", { true, "string to separate the line numbers column from the rest of the buffer (default '|')" } },
-        { "cursor-separator", { true, "identical to -separator but applies only to the line of the cursor (default is the same value passed to -separator)" } },
-        { "min-digits", { true, "use at least the given number of columns to display line numbers (default 2)" } },
-        { "hlcursor", { false, "highlight the cursor line with a separate face" } } },
+        { "relative", { {}, "show line numbers relative to the main cursor line" } },
+        { "full-relative", { {}, "show line numbers relative to the main cursor line and the main cursor line as 0" } },
+        { "separator", { ArgCompleter{}, "string to separate the line numbers column from the rest of the buffer (default '|')" } },
+        { "cursor-separator", { ArgCompleter{}, "identical to -separator but applies only to the line of the cursor (default is the same value passed to -separator)" } },
+        { "min-digits", { ArgCompleter{}, "use at least the given number of columns to display line numbers (default 2)" } },
+        { "hlcursor", { {}, "highlight the cursor line with a separate face" } } },
         ParameterDesc::Flags::None, 0, 0
     }
 };
 struct LineNumbersHighlighter : Highlighter
 {
-    LineNumbersHighlighter(bool relative, bool hl_cursor_line, String separator, String cursor_separator, int min_digits)
+    LineNumbersHighlighter(bool relative, bool zero_cursor_line, bool hl_cursor_line, String separator, String cursor_separator, int min_digits)
       : Highlighter{HighlightPass::Move},
         m_relative{relative},
+        m_zero_cursor_line{zero_cursor_line},
         m_hl_cursor_line{hl_cursor_line},
         m_separator{std::move(separator)},
         m_cursor_separator{std::move(cursor_separator)},
         m_min_digits{min_digits} {}
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         ParametersParser parser(params, line_numbers_desc.params);
 
@@ -1152,8 +1046,9 @@ struct LineNumbersHighlighter : Highlighter
             throw runtime_error("min digits must be positive");
         if (min_digits > 10)
             throw runtime_error("min digits is limited to 10");
-
-        return std::make_unique<LineNumbersHighlighter>((bool)parser.get_switch("relative"), (bool)parser.get_switch("hlcursor"), separator.str(), cursor_separator.str(), min_digits);
+        const bool relative = (bool)parser.get_switch("relative");
+        const bool full_relative = (bool)parser.get_switch("full-relative");
+        return make_unique_ptr<LineNumbersHighlighter>(relative or full_relative, full_relative, (bool)parser.get_switch("hlcursor"), separator.str(), cursor_separator.str(), min_digits);
     }
 
 private:
@@ -1168,24 +1063,24 @@ private:
         const Face face = faces["LineNumbers"];
         const Face face_wrapped = faces["LineNumbersWrapped"];
         const Face face_absolute = faces["LineNumberCursor"];
-        int digit_count = compute_digit_count(context.context);
+        int digit_count = compute_digit_count(context);
 
         char format[16];
-        format_to(format, "%{}d", digit_count);
+        format_to(format, "\\{:{}}", digit_count);
         const int main_line = (int)context.context.selections().main().cursor().line + 1;
         int last_line = -1;
         for (auto& line : display_buffer.lines())
         {
             const int current_line = (int)line.range().begin.line + 1;
             const bool is_cursor_line = main_line == current_line;
-            const int line_to_format = (m_relative and not is_cursor_line) ?
+            const int line_to_format = (m_relative and (not is_cursor_line or m_zero_cursor_line)) ?
                                        current_line - main_line : current_line;
             char buffer[16];
-            snprintf(buffer, 16, format, std::abs(line_to_format));
+            format_to(buffer, format, std::abs(line_to_format));
             const auto atom_face = last_line == current_line ? face_wrapped :
                 ((m_hl_cursor_line and is_cursor_line) ? face_absolute : face);
 
-            const auto& separator = is_cursor_line && last_line != current_line
+            const auto& separator = is_cursor_line and last_line != current_line
                                     ? m_cursor_separator : m_separator;
 
             line.insert(line.begin(), {buffer, atom_face});
@@ -1200,8 +1095,8 @@ private:
         if (contains(context.disabled_ids, ms_id))
             return;
 
-        ColumnCount width = compute_digit_count(context.context) + m_separator.column_length();
-        setup.window_range.column -= std::min(width, setup.window_range.column);
+        ColumnCount width = compute_digit_count(context) + m_separator.column_length();
+        setup.widget_columns += width;
     }
 
     void fill_unique_ids(Vector<StringView>& unique_ids) const override
@@ -1209,29 +1104,32 @@ private:
         unique_ids.push_back(ms_id);
     }
 
-    int compute_digit_count(const Context& context) const
+    int compute_digit_count(const HighlightContext& context) const
     {
         int digit_count = 0;
-        LineCount last_line = context.buffer().line_count();
-        for (LineCount c = last_line; c > 0; c /= 10)
+        auto cursor_line = context.context.selections().main().cursor().line + 1;
+        LineCount line_count = (m_relative and m_zero_cursor_line)
+            ? std::max(abs(context.setup.first_line - cursor_line),
+                       abs(context.setup.first_line + context.setup.line_count - cursor_line))
+            : context.context.buffer().line_count();
+        for (LineCount c = line_count; c > 0; c /= 10)
             ++digit_count;
         return std::max(digit_count, m_min_digits);
     }
 
     const bool m_relative;
+    const bool m_zero_cursor_line;
     const bool m_hl_cursor_line;
     const String m_separator;
     const String m_cursor_separator;
     const int m_min_digits;
 };
 
-constexpr StringView LineNumbersHighlighter::ms_id;
-
-
 const HighlighterDesc show_matching_desc = {
     "Apply the MatchingChar face to the char matching the one under the cursor",
-    {}
+    { { { "previous", {} } }, ParameterDesc::Flags::SwitchesOnlyAtStart, 0, 0 }
 };
+template<bool match_prev>
 void show_matching_char(HighlightContext context, DisplayBuffer& display_buffer, BufferRange)
 {
     const Face face = context.context.faces()["MatchingChar"];
@@ -1244,11 +1142,18 @@ void show_matching_char(HighlightContext context, DisplayBuffer& display_buffer,
         if (pos < range.begin or pos >= range.end)
             continue;
 
-        Utf8Iterator it{buffer.iterator_at(pos), buffer};
+        utf8::iterator it{buffer.iterator_at(pos), buffer};
         auto match = find(matching_pairs, *it);
+        bool matching_prev = match == matching_pairs.end() and match_prev;
+        if (matching_prev)
+            match = find(matching_pairs, *--it);
 
         if (match == matching_pairs.end())
             continue;
+
+        if (matching_prev)
+            highlight_range(display_buffer, it.base().coord(), (it+1).base().coord(),
+                            false, apply_face(face));
 
         int level = 0;
         if (((match - matching_pairs.begin()) % 2) == 0)
@@ -1290,9 +1195,10 @@ void show_matching_char(HighlightContext context, DisplayBuffer& display_buffer,
     }
 }
 
-std::unique_ptr<Highlighter> create_matching_char_highlighter(HighlighterParameters params, Highlighter*)
+UniquePtr<Highlighter> create_matching_char_highlighter(HighlighterParameters params, Highlighter*)
 {
-    return make_highlighter(show_matching_char);
+    ParametersParser parser{params, show_matching_desc.params};
+    return make_highlighter(parser.get_switch("previous") ? show_matching_char<true> : show_matching_char<false>);
 }
 
 void highlight_selections(HighlightContext context, DisplayBuffer& display_buffer, BufferRange)
@@ -1330,31 +1236,40 @@ void highlight_selections(HighlightContext context, DisplayBuffer& display_buffe
 
 void expand_unprintable(HighlightContext context, DisplayBuffer& display_buffer, BufferRange)
 {
+    auto is_printable = [](Codepoint cp) { // follow musl iswprint set of printable characters, but with straightforward impl
+        if (cp < 0xff)
+            return cp == '\n' or cp >= ' ';
+        else if (cp == 0x2028 or cp == 0x2029 or (cp >= 0xFFF9 and cp <= 0xFFFB))
+            return false;
+        return true;
+    };
     const auto& buffer = context.context.buffer();
-    auto error = context.context.faces()["Error"];
+    auto error = context.context.faces()[FaceSpec{{}, "Error"}];
     for (auto& line : display_buffer.lines())
     {
         for (auto atom_it = line.begin(); atom_it != line.end(); ++atom_it)
         {
-            if (atom_it->type() == DisplayAtom::Range)
-            {
-                for (auto it  = get_iterator(buffer, atom_it->begin()),
-                          end = get_iterator(buffer, atom_it->end()); it < end;)
-                {
-                    auto coord = it.coord();
-                    Codepoint cp = utf8::read_codepoint(it, end);
-                    if (cp != '\n' and not iswprint((wchar_t)cp))
-                    {
-                        if (coord != atom_it->begin())
-                            atom_it = ++line.split(atom_it, coord);
-                        if (it.coord() < atom_it->end())
-                            atom_it = line.split(atom_it, it.coord());
+            if (atom_it->type() != DisplayAtom::Range)
+                continue;
 
-                        atom_it->replace("�");
-                        atom_it->face = error;
-                        break;
-                    }
+            auto begin = atom_it->begin();
+            auto line_data = buffer[begin.line].data();
+            for (auto it  = line_data + begin.column, end = line_data + atom_it->end().column; it < end;)
+            {
+                auto next = it;
+                Codepoint cp = utf8::read_codepoint(next, end);
+                if (not is_printable(cp))
+                {
+                    if (ByteCount pos(it - line_data); pos != begin.column)
+                        atom_it = ++line.split(atom_it, {begin.line, pos});
+                    if (ByteCount pos(next - line_data); pos < atom_it->end().column)
+                        atom_it = line.split(atom_it, {begin.line, pos});
+
+                    atom_it->replace("�");
+                    atom_it->face = error;
+                    break;
                 }
+                it = next;
             }
         }
     }
@@ -1411,23 +1326,26 @@ const HighlighterDesc flag_lines_desc = {
 };
 struct FlagLinesHighlighter : Highlighter
 {
-    FlagLinesHighlighter(String option_name, String default_face)
+    FlagLinesHighlighter(String option_name, String default_face, bool after)
         : Highlighter{HighlightPass::Move},
           m_option_name{std::move(option_name)},
-          m_default_face{std::move(default_face)} {}
+          m_default_face{std::move(default_face)},
+          m_after(after) {}
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
-        if (params.size() != 2)
-            throw runtime_error("wrong parameter count");
+        ParametersParser parser{params, {
+            {{"after", {{}, "display at line end" }}},
+            ParameterDesc::Flags::SwitchesOnlyAtStart, 2, 2
+        }};
 
-        const String& option_name = params[1];
-        const String& default_face = params[0];
+        const String& default_face = parser[0];
+        const String& option_name = parser[1];
 
         // throw if wrong option type
         GlobalScope::instance().options()[option_name].get<LineAndSpecList>();
 
-        return std::make_unique<FlagLinesHighlighter>(option_name, default_face);
+        return make_unique_ptr<FlagLinesHighlighter>(option_name, default_face, (bool)parser.get_switch("after"));
     }
 
 private:
@@ -1465,6 +1383,17 @@ private:
             auto it = find_if(lines,
                               [&](const LineAndSpec& l)
                               { return std::get<0>(l) == line_num; });
+            if (m_after)
+            {
+                if (it != lines.end())
+                {
+                    DisplayLine& display_line = display_lines[it - lines.begin()];
+                    std::copy(std::make_move_iterator(display_line.begin()),
+                              std::make_move_iterator(display_line.end()),
+                              std::inserter(line, line.end()));
+                }
+                continue;
+            }
             if (it == lines.end())
                 line.insert(line.begin(), empty);
             else
@@ -1483,6 +1412,9 @@ private:
 
     void do_compute_display_setup(HighlightContext context, DisplaySetup& setup) const override
     {
+        if (m_after)
+            return;
+
         auto& line_flags = context.context.options()[m_option_name].get_mutable<LineAndSpecList>();
         const auto& buffer = context.context.buffer();
         update_line_specs_ifn(buffer, line_flags);
@@ -1499,11 +1431,12 @@ private:
             return;
         }
 
-        setup.window_range.column -= std::min(width, setup.window_range.column);
+        setup.widget_columns += width;
     }
 
     String m_option_name;
     String m_default_face;
+    bool m_after;
 };
 
 bool is_empty(const InclusiveBufferRange& range)
@@ -1556,7 +1489,7 @@ struct OptionBasedHighlighter : Highlighter
         : Highlighter{pass}
         , m_option_name{std::move(option_name)} {}
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         if (params.size() != 1)
             throw runtime_error("wrong parameter count");
@@ -1565,7 +1498,7 @@ struct OptionBasedHighlighter : Highlighter
         // throw if wrong option type
         GlobalScope::instance().options()[option_name].get<OptionType>();
 
-        return std::make_unique<DerivedType>(option_name);
+        return make_unique_ptr<DerivedType>(option_name);
     }
 
     OptionType& get_option(const HighlightContext& context) const
@@ -1595,6 +1528,7 @@ void option_list_postprocess(Vector<RangeAndString, MemoryDomain::Options>& opt)
 void option_update(RangeAndStringList& opt, const Context& context)
 {
     update_ranges(context.buffer(), opt.prefix, opt.list);
+    opt.prefix = context.buffer().timestamp();
 }
 
 bool option_add_from_strings(Vector<RangeAndString, MemoryDomain::Options>& opt, ConstArrayView<String> strs)
@@ -1625,6 +1559,7 @@ private:
         auto& buffer = context.context.buffer();
         auto& range_and_faces = get_option(context);
         update_ranges(buffer, range_and_faces.prefix, range_and_faces.list);
+        range_and_faces.prefix = buffer.timestamp();
 
         for (auto& [range, face] : range_and_faces.list)
         {
@@ -1646,7 +1581,7 @@ const HighlighterDesc replace_ranges_desc = {
     "each spec is interpreted as a display line to display in place of the range",
     {}
 };
-struct ReplaceRangesHighlighter : OptionBasedHighlighter<RangeAndStringList, ReplaceRangesHighlighter, HighlightPass::Move>
+struct ReplaceRangesHighlighter : OptionBasedHighlighter<RangeAndStringList, ReplaceRangesHighlighter, HighlightPass::Replace>
 {
     using ReplaceRangesHighlighter::OptionBasedHighlighter::OptionBasedHighlighter;
 private:
@@ -1669,22 +1604,33 @@ private:
         auto& sels = context.context.selections();
         auto& range_and_faces = get_option(context);
         update_ranges(buffer, range_and_faces.prefix, range_and_faces.list);
+        range_and_faces.prefix = buffer.timestamp();
 
         for (auto& [range, spec] : range_and_faces.list)
         {
             try
             {
-                if (!is_valid(buffer, range.first) or (!is_empty(range) and !is_valid(buffer, range.last)) or !is_fully_selected(sels, range))
+                if (not is_valid(buffer, range.first) or (not is_empty(range) and not is_valid(buffer, range.last)) or not is_fully_selected(sels, range))
                     continue;
-                auto replacement = parse_display_line(spec, context.context.faces());
                 auto end = is_empty(range) ? range.first : buffer.char_next(range.last);
                 replace_range(display_buffer, range.first, end,
                               [&, range=BufferRange{range.first, end}]
-                              (DisplayLine& line, DisplayLine::iterator pos){
-                                  for (auto& atom : replacement)
+                              (DisplayLineList& lines, DisplayLineList::iterator line, DisplayLine::iterator pos){
+                                  auto it = spec.begin(), eol = find(spec, '\n');
+                                  while (true)
                                   {
-                                      atom.replace(range);
-                                      pos = ++line.insert(pos, std::move(atom));
+                                      for (auto& atom : parse_display_line({it, eol}, context.context.faces()))
+                                      {
+                                          atom.replace(range);
+                                          pos = ++line->insert(pos, std::move(atom));
+                                      }
+                                      if (eol == spec.end())
+                                          break;
+                                      auto remaining = line->extract(pos, line->end());
+                                      line = lines.insert(++line, remaining);
+                                      pos = line->begin();
+                                      it = ++eol;
+                                      eol = std::find(it, spec.end(), '\n');
                                   }
                               });
             }
@@ -1699,21 +1645,24 @@ private:
         auto& sels = context.context.selections();
         auto& range_and_faces = get_option(context);
         update_ranges(buffer, range_and_faces.prefix, range_and_faces.list);
+        range_and_faces.prefix = buffer.timestamp();
 
         for (auto& [range, spec] : range_and_faces.list)
         {
-            if (!is_valid(buffer, range.first) or (!is_empty(range) and !is_valid(buffer, range.last)) or !is_fully_selected(sels, range))
+            if (not is_valid(buffer, range.first) or (not is_empty(range) and not is_valid(buffer, range.last)) or not is_fully_selected(sels, range))
                 continue;
 
-            if (range.first.line < setup.window_pos.line and range.last.line >= setup.window_pos.line)
-                setup.window_pos.line = range.first.line;
+            auto last = is_empty(range) ? range.first : buffer.char_next(range.last);
+            if (range.first.line < setup.first_line and last.line >= setup.first_line)
+                setup.first_line = range.first.line;
 
-            if (range.last.line >= setup.window_pos.line and
-                range.first.line <= setup.window_pos.line + setup.window_range.line and
-                range.first.line != range.last.line)
+            if (last.line >= setup.first_line and
+                range.first.line <= setup.first_line + setup.line_count and
+                range.first.line != last.line)
             {
-                auto removed_count = range.last.line - range.first.line;
-                setup.window_range.line += removed_count;
+                auto added_count = std::count(spec.begin(), spec.end(), '\n');
+                auto removed_count = last.line - range.first.line;
+                setup.line_count += removed_count - added_count;
             }
         }
     }
@@ -1730,6 +1679,8 @@ HighlightPass parse_passes(StringView str)
             passes |= HighlightPass::Move;
         else if (pass == "wrap")
             passes |= HighlightPass::Wrap;
+        else if (pass == "replace")
+            passes |= HighlightPass::Replace;
         else
             throw runtime_error{format("invalid highlight pass: {}", pass)};
     }
@@ -1743,27 +1694,27 @@ const HighlighterDesc higlighter_group_desc = {
     "Parameters: [-passes <passes>]\n"
     "Creates a group that can contain other highlighters",
     { {
-        { "passes", { true, "flags(colorize|move|wrap) "
-                            "kind of highlighters can be put in the group "
-                            "(default colorize)" } } },
+        { "passes", { ArgCompleter{}, "flags(colorize|move|wrap|replace) "
+                                       "kind of highlighters can be put in the group "
+                                       "(default colorize)" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 0, 0
     }
 };
-std::unique_ptr<Highlighter> create_highlighter_group(HighlighterParameters params, Highlighter*)
+UniquePtr<Highlighter> create_highlighter_group(HighlighterParameters params, Highlighter*)
 {
     ParametersParser parser{params, higlighter_group_desc.params};
     HighlightPass passes = parse_passes(parser.get_switch("passes").value_or("colorize"));
 
-    return std::make_unique<HighlighterGroup>(passes);
+    return make_unique_ptr<HighlighterGroup>(passes);
 }
 
 const HighlighterDesc ref_desc = {
     "Parameters: [-passes <passes>] <path>\n"
     "Reference the highlighter at <path> in shared highlighters",
     { {
-        { "passes", { true, "flags(colorize|move|wrap) "
-                            "kind of highlighters that can be referenced "
-                            "(default colorize)" } } },
+        { "passes", { ArgCompleter{}, "flags(colorize|move|wrap|replace) "
+                                      "kind of highlighters that can be referenced "
+                                      "(default colorize)" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 1, 1
     }
 };
@@ -1772,11 +1723,11 @@ struct ReferenceHighlighter : Highlighter
     ReferenceHighlighter(HighlightPass passes, String name)
         : Highlighter{passes}, m_name{std::move(name)} {}
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         ParametersParser parser{params, ref_desc.params};
         HighlightPass passes = parse_passes(parser.get_switch("passes").value_or("colorize"));
-        return std::make_unique<ReferenceHighlighter>(passes, parser[0]);
+        return make_unique_ptr<ReferenceHighlighter>(passes, parser[0]);
     }
 
 private:
@@ -1788,7 +1739,7 @@ private:
             return write_to_debug_buffer(format("highlighting recursion detected with ref to {}", m_name));
 
         running_refs.push_back(desc);
-        auto pop_desc = on_scope_end([] { running_refs.pop_back(); });
+        auto pop_desc = OnScopeEnd([] { running_refs.pop_back(); });
 
         try
         {
@@ -1833,119 +1784,78 @@ struct RegexMatch
 
 using RegexMatchList = Vector<RegexMatch, MemoryDomain::Regions>;
 
-void insert_matches(const Buffer& buffer, RegexMatchList& matches, const Regex& regex, bool capture, LineRange range)
-{
-    size_t pivot = matches.size();
-    capture = capture and regex.mark_count() > 0;
-    ThreadedRegexVM<const char*, RegexMode::Forward | RegexMode::Search> vm{*regex.impl()};
-    for (auto line = range.begin; line < range.end; ++line)
-    {
-        const StringView l = buffer[line];
-        const auto flags = RegexExecFlags::NotEndOfLine; // buffer line already ends with \n
-        for (auto&& m : RegexIterator{l.begin(), l.end(), vm, flags})
-        {
-            const bool with_capture = capture and m[1].matched and
-                                      m[0].second - m[0].first < std::numeric_limits<uint16_t>::max();
-            matches.push_back({
-                line,
-                (int)(m[0].first - l.begin()),
-                (int)(m[0].second - l.begin()),
-                (uint16_t)(with_capture ? m[1].first - m[0].first : 0),
-                (uint16_t)(with_capture ? m[1].second - m[1].first : 0)
-            });
-        }
-    }
-
-    auto pos = std::lower_bound(matches.begin(), matches.begin() + pivot, range.begin,
-                                [](const RegexMatch& m, LineCount l) { return m.line < l; });
-    kak_assert(pos == matches.begin() + pivot or pos->line >= range.end); // We should not have had matches for range
-
-    // Move new matches into position.
-    std::rotate(pos, matches.begin() + pivot, matches.end());
-}
-
-void update_matches(const Buffer& buffer, ConstArrayView<LineModification> modifs,
-                    RegexMatchList& matches)
-{
-    // remove out of date matches and update line for others
-    auto ins_pos = matches.begin();
-    for (auto it = ins_pos; it != matches.end(); ++it)
-    {
-        auto modif_it = std::upper_bound(modifs.begin(), modifs.end(), it->line,
-                                         [](const LineCount& l, const LineModification& c)
-                                         { return l < c.old_line; });
-
-        if (modif_it != modifs.begin())
-        {
-            auto& prev = *(modif_it-1);
-            if (it->line < prev.old_line + prev.num_removed)
-                continue; // match removed
-
-            it->line += prev.diff();
-        }
-
-        kak_assert(buffer.is_valid(it->begin_coord()) or
-                   buffer[it->line].length() == it->begin);
-        kak_assert(buffer.is_valid(it->end_coord()) or
-                   buffer[it->line].length() == it->end);
-
-        if (ins_pos != it)
-            *ins_pos = std::move(*it);
-        ++ins_pos;
-    }
-    matches.erase(ins_pos, matches.end());
-}
-
 struct RegionMatches : UseMemoryDomain<MemoryDomain::Highlight>
 {
     RegexMatchList begin_matches;
     RegexMatchList end_matches;
     RegexMatchList recurse_matches;
+};
 
-    static bool compare_to_begin(const RegexMatch& lhs, BufferCoord rhs)
-    {
-        return lhs.begin_coord() < rhs;
-    }
+struct ForwardHighlighterApplier
+{
+    DisplayBuffer& display_buffer;
+    HighlightContext& context;
+    DisplayLineList::iterator cur_line = display_buffer.lines().begin();
+    DisplayLineList::iterator end_line = display_buffer.lines().end();
+    DisplayLine::iterator cur_atom = cur_line->begin();
+    DisplayBuffer region_display{};
 
-    RegexMatchList::const_iterator find_next_begin(BufferCoord pos) const
+    void operator()(BufferCoord begin, BufferCoord end, Highlighter& highlighter)
     {
-        return std::lower_bound(begin_matches.begin(), begin_matches.end(),
-                                pos, compare_to_begin);
-    }
+        if (begin == end)
+            return;
 
-    RegexMatchList::const_iterator find_matching_end(const Buffer& buffer, BufferCoord beg_pos, Optional<StringView> capture) const
-    {
-        auto end_it = end_matches.begin();
-        auto rec_it = recurse_matches.begin();
-        int recurse_level = 0;
-        while (true)
+        auto first_line = std::find_if(cur_line, end_line, [&](auto&& line) { return line.range().end > begin; });
+        if (first_line != cur_line and first_line != end_line)
+            cur_atom = first_line->begin();
+        cur_line = first_line;
+        if (cur_line == end_line or cur_line->range().begin >= end)
+            return;
+
+        auto& region_lines = region_display.lines();
+        region_lines.clear();
+        Vector<std::pair<DisplayLineList::iterator, size_t>> insert_pos;
+        while (cur_line != end_line and cur_line->range().begin < end)
         {
-            end_it = std::lower_bound(end_it, end_matches.end(), beg_pos,
-                                      compare_to_begin);
-            rec_it = std::lower_bound(rec_it, recurse_matches.end(), beg_pos,
-                                      compare_to_begin);
+            auto& line = *cur_line;
+            auto first = std::find_if(cur_atom, line.end(), [&](auto&& atom) { return atom.has_buffer_range() and atom.end() > begin; });
+            if (first != line.end() and first->type() == DisplayAtom::Range and first->begin() < begin)
+                first = ++line.split(first, begin);
+            auto idx = first - line.begin();
 
-            if (end_it == end_matches.end())
-                return end_it;
+            auto last = std::find_if(first, line.end(), [&](auto&& atom) { return atom.has_buffer_range() and atom.end() > end; });
+            if (last != line.end() and last->type() == DisplayAtom::Range and last->begin() < end)
+                last = ++line.split(last, end);
 
-            while (rec_it != recurse_matches.end() and
-                   rec_it->end_coord() <= end_it->end_coord())
+            if (line.begin() + idx != last)
             {
-                if (not capture or rec_it->capture(buffer) == *capture)
-                    ++recurse_level;
-                ++rec_it;
+                insert_pos.emplace_back(cur_line, idx);
+                region_lines.push_back(line.extract(line.begin() + idx, last));
             }
 
-            if (not capture or *capture == end_it->capture(buffer))
-            {
-                if (recurse_level == 0)
-                    return end_it;
-                --recurse_level;
-            }
+            if (idx != line.atoms().size())
+                break;
+            else if (++cur_line != end_line)
+                cur_atom = cur_line->begin();
+        }
 
-            if (beg_pos != end_it->end_coord())
-                beg_pos = end_it->end_coord();
-            ++end_it;
+        if (region_lines.empty())
+            return;
+
+        region_display.compute_range();
+        highlighter.highlight(context, region_display, {begin, end});
+
+        for (size_t i = 0; i < insert_pos.size(); ++i)
+        {
+            auto& [line_it, idx] = insert_pos[i];
+            auto& atoms = region_lines[i].atoms();
+            auto it = line_it->insert(
+                line_it->begin() + idx,
+                std::move_iterator(atoms.begin()),
+                std::move_iterator(atoms.end()));
+
+            if (line_it == cur_line)
+                cur_atom = it + atoms.size();
         }
     }
 };
@@ -1961,8 +1871,8 @@ const HighlighterDesc region_desc = {
     "highlighter as defined by <type> and eventual <params>...\n"
     "The region starts at <begin> match and ends at the first <end>",
     { {
-        { "match-capture", { false, "only consider region ending/recurse delimiters whose first capture group match the region beginning delimiter" } },
-        { "recurse",       { true, "make the region end on the first ending delimiter that does not close the given parameter" } } },
+        { "match-capture", { {}, "only consider region ending/recurse delimiters whose first capture group match the region beginning delimiter" } },
+        { "recurse",       { ArgCompleter{}, "make the region end on the first ending delimiter that does not close the given parameter" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart | ParameterDesc::Flags::IgnoreUnknownSwitches,
         3
     }
@@ -2002,28 +1912,22 @@ public:
         auto default_region_it = m_regions.find(m_default_region);
         const bool apply_default = default_region_it != m_regions.end();
 
-        auto last_begin = (begin == regions.begin()) ?
-                             range.begin : (begin-1)->end;
+        auto last_begin = (begin == regions.begin()) ? range.begin : (begin-1)->end;
         kak_assert(begin <= end);
+
+        ForwardHighlighterApplier apply_highlighter{display_buffer, context};
         for (; begin != end; ++begin)
         {
             if (apply_default and last_begin < begin->begin)
-                apply_highlighter(context, display_buffer,
-                                  correct(last_begin), correct(begin->begin),
-                                  *default_region_it->value);
+                apply_highlighter(correct(last_begin), correct(begin->begin), *default_region_it->value);
 
-            auto it = m_regions.find(begin->region);
-            if (it == m_regions.end())
-                continue;
-            apply_highlighter(context, display_buffer,
-                              correct(begin->begin), correct(begin->end),
-                              *it->value);
+            apply_highlighter(correct(begin->begin), correct(begin->end), *begin->highlighter);
             last_begin = begin->end;
         }
         if (apply_default and last_begin < display_range.end)
-            apply_highlighter(context, display_buffer,
-                              correct(last_begin), range.end,
-                              *default_region_it->value);
+            apply_highlighter(correct(last_begin), range.end, *default_region_it->value);
+
+        display_buffer.compute_range();
     }
 
     bool has_children() const override { return true; }
@@ -2041,7 +1945,7 @@ public:
             return it->value->get_child({sep_it+1, path.end()});
     }
 
-    void add_child(String name, std::unique_ptr<Highlighter>&& hl, bool override) override
+    void add_child(String name, UniquePtr<Highlighter>&& hl, bool override) override
     {
         if (not dynamic_cast<RegionHighlighter*>(hl.get()))
             throw runtime_error{"only region highlighter can be added as child of a regions highlighter"};
@@ -2049,7 +1953,7 @@ public:
         if (not override and it != m_regions.end())
             throw runtime_error{format("duplicate id: '{}'", name)};
 
-        std::unique_ptr<RegionHighlighter> region_hl{dynamic_cast<RegionHighlighter*>(hl.release())};
+        UniquePtr<RegionHighlighter> region_hl{dynamic_cast<RegionHighlighter*>(hl.release())};
         if (region_hl->is_default())
         {
             if (not m_default_region.empty())
@@ -2069,7 +1973,10 @@ public:
         if (id == m_default_region)
             m_default_region = String{};
 
-        m_regions.remove(id);
+        auto it = m_regions.find(id);
+        if (it == m_regions.end())
+            throw child_not_found(format("no such id: {}", id));
+        m_regions.remove(it);
         ++m_regions_timestamp;
     }
 
@@ -2084,14 +1991,15 @@ public:
         }
 
         auto container = m_regions | transform(&decltype(m_regions)::Item::key);
-        return { 0, 0, complete(path, cursor_pos, container) };
+        auto completions_flags = group ? Completions::Flags::None : Completions::Flags::Menu;
+        return { 0, 0, complete(path, cursor_pos, container), completions_flags };
     }
 
-    static std::unique_ptr<Highlighter> create(HighlighterParameters params, Highlighter*)
+    static UniquePtr<Highlighter> create(HighlighterParameters params, Highlighter*)
     {
         if (not params.empty())
             throw runtime_error{"unexpected parameters"};
-        return std::make_unique<RegionsHighlighter>();
+        return make_unique_ptr<RegionsHighlighter>();
     }
 
     static bool is_regions(Highlighter* parent)
@@ -2103,7 +2011,7 @@ public:
         return false;
     }
 
-    static std::unique_ptr<Highlighter> create_region(HighlighterParameters params, Highlighter* parent)
+    static UniquePtr<Highlighter> create_region(HighlighterParameters params, Highlighter* parent)
     {
         if (not is_regions(parent))
             throw runtime_error{"region highlighter can only be added to a regions parent"};
@@ -2114,24 +2022,23 @@ public:
         if (parser[0].empty() or parser[1].empty())
             throw runtime_error("begin and end must not be empty");
 
-        const RegexCompileFlags flags = match_capture ?
-            RegexCompileFlags::Optimize : RegexCompileFlags::NoSubs | RegexCompileFlags::Optimize;
-
         const auto& type = parser[2];
         auto& registry = HighlighterRegistry::instance();
         auto it = registry.find(type);
         if (it == registry.end())
             throw runtime_error(format("no such highlighter type: '{}'", type));
 
-        Regex recurse;
+        // validate regexes, TODO: less costly
+        Regex{parser[0]};
+        Regex{parser[1]};
         if (auto recurse_switch = parser.get_switch("recurse"))
-            recurse = Regex{*recurse_switch, flags};
+            Regex{*recurse_switch};
 
         auto delegate = it->value.factory(parser.positionals_from(3), nullptr);
-        return std::make_unique<RegionHighlighter>(std::move(delegate), Regex{parser[0], flags}, Regex{parser[1], flags}, recurse, match_capture);
+        return make_unique_ptr<RegionHighlighter>(std::move(delegate), parser[0], parser[1], parser.get_switch("recurse").value_or("").str(), match_capture);
     }
 
-    static std::unique_ptr<Highlighter> create_default_region(HighlighterParameters params, Highlighter* parent)
+    static UniquePtr<Highlighter> create_default_region(HighlighterParameters params, Highlighter* parent)
     {
         if (not is_regions(parent))
             throw runtime_error{"default-region highlighter can only be added to a regions parent"};
@@ -2139,142 +2046,21 @@ public:
         static const ParameterDesc param_desc{ {}, ParameterDesc::Flags::SwitchesOnlyAtStart, 1 };
         ParametersParser parser{params, param_desc};
 
-        auto delegate = HighlighterRegistry::instance()[parser[0]].factory(parser.positionals_from(1), nullptr);
-        return std::make_unique<RegionHighlighter>(std::move(delegate));
+        const auto& type = parser[0];
+        auto& registry = HighlighterRegistry::instance();
+        auto it = registry.find(type);
+        if (it == registry.end())
+            throw runtime_error(format("no such highlighter type: '{}'", type));
+
+        auto delegate = it->value.factory(parser.positionals_from(1), nullptr);
+        return make_unique_ptr<RegionHighlighter>(std::move(delegate));
     }
 
 private:
-    struct Region
-    {
-        BufferCoord begin;
-        BufferCoord end;
-        StringView region;
-    };
-    using RegionList = Vector<Region, MemoryDomain::Highlight>;
-
-    struct Cache
-    {
-        size_t buffer_timestamp = 0;
-        size_t regions_timestamp = 0;
-        LineRangeSet ranges;
-        std::unique_ptr<RegionMatches[]> matches;
-        HashMap<BufferRange, RegionList, MemoryDomain::Highlight> regions;
-    };
-
-    using RegionAndMatch = std::pair<size_t, RegexMatchList::const_iterator>;
-
-    // find the begin closest to pos in all matches
-    RegionAndMatch find_next_begin(const Cache& cache, BufferCoord pos) const
-    {
-        RegionAndMatch res{0, cache.matches[0].find_next_begin(pos)};
-        for (size_t i = 1; i < m_regions.size(); ++i)
-        {
-            const auto& matches = cache.matches[i];
-            auto it = matches.find_next_begin(pos);
-            if (it != matches.begin_matches.end() and
-                (res.second == cache.matches[res.first].begin_matches.end() or
-                 it->begin_coord() < res.second->begin_coord()))
-                res = RegionAndMatch{i, it};
-        }
-        return res;
-    }
-
-    bool update_matches(Cache& cache, const Buffer& buffer, LineRange range)
-    {
-        const size_t buffer_timestamp = buffer.timestamp();
-        if (cache.buffer_timestamp == 0 or
-            cache.regions_timestamp != m_regions_timestamp)
-        {
-            cache.matches.reset(new RegionMatches[m_regions.size()]);
-            for (size_t i = 0; i < m_regions.size(); ++i)
-            {
-                cache.matches[i] = RegionMatches{};
-                m_regions.item(i).value->add_matches(buffer, range, cache.matches[i]);
-            }
-            cache.ranges.reset(range);
-            cache.buffer_timestamp = buffer_timestamp;
-            cache.regions_timestamp = m_regions_timestamp;
-            return true;
-        }
-        else
-        {
-            bool modified = false;
-            if (cache.buffer_timestamp != buffer_timestamp)
-            {
-                auto modifs = compute_line_modifications(buffer, cache.buffer_timestamp);
-                for (size_t i = 0; i < m_regions.size(); ++i)
-                {
-                    Kakoune::update_matches(buffer, modifs, cache.matches[i].begin_matches);
-                    Kakoune::update_matches(buffer, modifs, cache.matches[i].end_matches);
-                    Kakoune::update_matches(buffer, modifs, cache.matches[i].recurse_matches);
-                }
-
-                cache.ranges.update(modifs);
-                cache.buffer_timestamp = buffer_timestamp;
-                modified = true;
-            }
-
-            cache.ranges.add_range(range, [&, this](const LineRange& range) {
-                if (range.begin == range.end)
-                    return;
-                for (size_t i = 0; i < m_regions.size(); ++i)
-                    m_regions.item(i).value->add_matches(buffer, range, cache.matches[i]);
-                modified = true;
-            });
-            return modified;
-        }
-    }
-
-    const RegionList& get_regions_for_range(const Buffer& buffer, BufferRange range)
-    {
-        Cache& cache = m_cache.get(buffer);
-        if (update_matches(cache, buffer, {range.begin.line, std::min(buffer.line_count(), range.end.line + 1)}))
-            cache.regions.clear();
-
-        auto it = cache.regions.find(range);
-        if (it != cache.regions.end())
-            return it->value;
-
-        RegionList& regions = cache.regions[range];
-
-        for (auto begin = find_next_begin(cache, range.begin),
-                  end = RegionAndMatch{ 0, cache.matches[0].begin_matches.end() };
-             begin != end; )
-        {
-            const RegionMatches& matches = cache.matches[begin.first];
-            auto& region = m_regions.item(begin.first);
-            auto beg_it = begin.second;
-            auto end_it = matches.find_matching_end(buffer, beg_it->end_coord(),
-                                                    region.value->match_capture() ? beg_it->capture(buffer) : Optional<StringView>{});
-
-            if (end_it == matches.end_matches.end() or end_it->end_coord() >= range.end) // region continue past range end
-            {
-                auto begin_coord = beg_it->begin_coord();
-                if (begin_coord < range.end)
-                    regions.push_back({begin_coord, range.end, region.key});
-                break;
-            }
-
-            auto end_coord = end_it->end_coord();
-            regions.push_back({beg_it->begin_coord(), end_coord, region.key});
-
-            // With empty begin and end matches (for example if the regexes
-            // are /"\K/ and /(?=")/), that case can happen, and would
-            // result in an infinite loop.
-            if (end_coord == beg_it->begin_coord())
-            {
-                kak_assert(beg_it->empty() and end_it->empty());
-                ++end_coord.column;
-            }
-            begin = find_next_begin(cache, end_coord);
-        }
-        return regions;
-    }
-
     struct RegionHighlighter : public Highlighter
     {
-        RegionHighlighter(std::unique_ptr<Highlighter>&& delegate,
-                          Regex begin, Regex end, Regex recurse,
+        RegionHighlighter(UniquePtr<Highlighter>&& delegate,
+                          String begin, String end, String recurse,
                           bool match_capture)
             : Highlighter{delegate->passes()},
               m_delegate{std::move(delegate)},
@@ -2283,7 +2069,7 @@ private:
        {
        }
 
-        RegionHighlighter(std::unique_ptr<Highlighter>&& delegate)
+        RegionHighlighter(UniquePtr<Highlighter>&& delegate)
             : Highlighter{delegate->passes()}, m_delegate{std::move(delegate)}, m_default{true}
        {
        }
@@ -2298,7 +2084,7 @@ private:
             return m_delegate->get_child(path);
         }
 
-        void add_child(String name, std::unique_ptr<Highlighter>&& hl, bool override) override
+        void add_child(String name, UniquePtr<Highlighter>&& hl, bool override) override
         {
             return m_delegate->add_child(name, std::move(hl), override);
         }
@@ -2323,33 +2109,315 @@ private:
             return m_delegate->highlight(context, display_buffer, range);
         }
 
-        void add_matches(const Buffer& buffer, LineRange range, RegionMatches& matches) const
-        {
-            if (m_default)
-                return;
-
-            Kakoune::insert_matches(buffer, matches.begin_matches, m_begin, m_match_capture, range);
-            Kakoune::insert_matches(buffer, matches.end_matches, m_end, m_match_capture, range);
-            if (not m_recurse.empty())
-                Kakoune::insert_matches(buffer, matches.recurse_matches, m_recurse, m_match_capture, range);
-        }
 
         bool match_capture() const { return m_match_capture; }
         bool is_default() const { return m_default; }
 
         Highlighter& delegate() { return *m_delegate; }
 
-    private:
-        std::unique_ptr<Highlighter> m_delegate;
+    // private:
+        UniquePtr<Highlighter> m_delegate;
 
-        Regex m_begin;
-        Regex m_end;
-        Regex m_recurse;
+        String m_begin;
+        String m_end;
+        String m_recurse;
         bool  m_match_capture = false;
         bool  m_default = false;
     };
 
-    HashMap<String, std::unique_ptr<RegionHighlighter>, MemoryDomain::Highlight> m_regions;
+    struct Region
+    {
+        BufferCoord begin;
+        BufferCoord end;
+        RegionHighlighter* highlighter;
+    };
+    using RegionList = Vector<Region, MemoryDomain::Highlight>;
+
+    struct RegexKey
+    {
+        StringView regex;
+        bool match_captures;
+
+        friend size_t hash_value(const RegexKey& key) { return hash_values(key.regex, key.match_captures); }
+        friend bool operator==(const RegexKey&, const RegexKey&) = default;
+    };
+
+    struct Cache
+    {
+        size_t buffer_timestamp = 0;
+        size_t regions_timestamp = 0;
+        LineRangeSet ranges;
+        HashMap<RegexKey, RegexMatchList> matches;
+        HashMap<BufferRange, RegionList, MemoryDomain::Highlight> regions;
+    };
+
+
+    using RegionAndMatch = std::pair<size_t, RegexMatchList::const_iterator>;
+
+    static bool compare_to_begin(const RegexMatch& lhs, BufferCoord rhs)
+    {
+        return lhs.begin_coord() < rhs;
+    }
+
+    RegexMatchList::const_iterator find_matching_end(const Buffer& buffer, BufferCoord beg_pos, const RegexMatchList& end_matches, const RegexMatchList& recurse_matches, Optional<StringView> capture) const
+    {
+        auto end_it = end_matches.begin();
+        auto rec_it = recurse_matches.begin();
+        int recurse_level = 0;
+        while (true)
+        {
+            end_it = std::lower_bound(end_it, end_matches.end(), beg_pos,
+                                      compare_to_begin);
+            rec_it = std::lower_bound(rec_it, recurse_matches.end(), beg_pos,
+                                      compare_to_begin);
+
+            if (end_it == end_matches.end())
+                return end_it;
+
+            while (rec_it != recurse_matches.end() and
+                   rec_it->end_coord() <= end_it->end_coord())
+            {
+                if (not capture or rec_it->capture(buffer) == *capture)
+                    ++recurse_level;
+                ++rec_it;
+            }
+
+            if (not capture or *capture == end_it->capture(buffer))
+            {
+                if (recurse_level == 0)
+                    return end_it;
+                --recurse_level;
+            }
+
+            if (beg_pos != end_it->end_coord())
+                beg_pos = end_it->end_coord();
+            ++end_it;
+        }
+    }
+
+    // find the begin closest to pos in all matches
+    Optional<RegionAndMatch> find_next_begin(const Cache& cache, BufferCoord pos) const
+    {
+        Optional<RegionAndMatch> res;
+
+        for (size_t i = 0; i < m_regions.size(); ++i)
+        {
+            const auto& [key, region] = m_regions.item(i);
+            if (region->is_default())
+                continue;
+
+            const auto& matches = cache.matches.get(RegexKey{region->m_begin, region->match_capture()});
+            auto it = std::lower_bound(matches.begin(), matches.end(), pos, compare_to_begin);
+            if (it != matches.end() and (not res or it->begin_coord() < res->second->begin_coord()))
+                res = RegionAndMatch{i, it};
+        }
+        return res;
+    }
+
+    void add_regex(const String& str, bool captures)
+    {
+        const RegexKey key{str, captures};
+        if (str.empty() or m_regexes.contains(key))
+            return;
+
+        auto flags = RegexCompileFlags::Optimize;
+        if (not captures)
+            flags |= RegexCompileFlags::NoSubs;
+
+        m_regexes.insert({key, Regex{str, flags}});
+    }
+
+    class MatchAdder
+    {
+    public:
+        MatchAdder(RegionsHighlighter& region, const Buffer& buffer, Cache& cache) : m_buffer(buffer)
+        {
+            for (auto& [key, regex] : region.m_regexes)
+                cache.matches[key];
+            for (auto& [key, regex] : region.m_regexes)
+                m_matchers.push_back(Matcher{cache.matches.get(key), regex});
+        }
+
+        ~MatchAdder()
+        {
+            // Move new matches into position.
+            for (auto& [matches, regex, pivot, vm] : m_matchers)
+                std::inplace_merge(matches.begin(), matches.begin() + pivot, matches.end(),
+                                   [](const auto& lhs, const auto& rhs) { return lhs.line < rhs.line; });
+        }
+
+        void add(LineRange range)
+        {
+            for (auto line = range.begin; line < range.end; ++line)
+            {
+                const StringView l = m_buffer[line];
+                const auto flags = RegexExecFlags::NotEndOfLine; // buffer line already ends with \n
+
+                for (auto& [matches, regex, pivot, vm] : m_matchers)
+                {
+                    auto extra_flags = RegexExecFlags::None;
+                    auto pos = l.begin();
+                    while (vm.exec(pos, l.end(), l.begin(), l.end(), flags | extra_flags))
+                    {
+                        ConstArrayView<const char*> captures = vm.captures();
+                        const bool with_capture = regex.mark_count() > 0 and captures[2] != nullptr and
+                                                  captures[1] - captures[0] < std::numeric_limits<uint16_t>::max();
+                        matches.push_back({
+                            line,
+                            (int)(captures[0] - l.begin()),
+                            (int)(captures[1] - l.begin()),
+                            (uint16_t)(with_capture ? captures[2] - captures[0] : 0),
+                            (uint16_t)(with_capture ? captures[3] - captures[2] : 0)
+                        });
+                        pos = captures[1];
+
+                        extra_flags = (captures[0] == captures[1]) ? RegexExecFlags::NotInitialNull : RegexExecFlags::None;
+                    }
+                }
+            }
+        }
+
+    private:
+        struct Matcher
+        {
+            RegexMatchList& matches;
+            const Regex& regex;
+            size_t pivot = matches.size();
+            ThreadedRegexVM<const char*, RegexMode::Forward | RegexMode::Search> vm{*regex.impl()};
+        };
+
+        const Buffer& m_buffer;
+        Vector<Matcher> m_matchers;
+    };
+
+    void update_changed_lines(const Buffer& buffer, ConstArrayView<LineModification> modifs, Cache& cache)
+    {
+        for (auto& [key, matches] : cache.matches)
+        {
+            // remove out of date matches and update line for others
+            auto ins_pos = matches.begin();
+            for (auto it = ins_pos; it != matches.end(); ++it)
+            {
+                auto modif_it = std::upper_bound(modifs.begin(), modifs.end(), it->line,
+                                                 [](const LineCount& l, const LineModification& c)
+                                                 { return l < c.old_line; });
+
+                if (modif_it != modifs.begin())
+                {
+                    auto& prev = *(modif_it-1);
+                    if (it->line < prev.old_line + prev.num_removed)
+                        continue; // match removed
+
+                    it->line += prev.diff();
+                }
+
+                kak_assert(buffer.is_valid(it->begin_coord()) or
+                           buffer[it->line].length() == it->begin);
+                kak_assert(buffer.is_valid(it->end_coord()) or
+                           buffer[it->line].length() == it->end);
+
+                if (ins_pos != it)
+                    *ins_pos = std::move(*it);
+                ++ins_pos;
+            }
+            matches.erase(ins_pos, matches.end());
+        }
+    }
+
+    bool update_matches(Cache& cache, const Buffer& buffer, LineRange range)
+    {
+        const size_t buffer_timestamp = buffer.timestamp();
+        if (cache.buffer_timestamp == 0 or
+            cache.regions_timestamp != m_regions_timestamp)
+        {
+            m_regexes.clear();
+            cache.matches.clear();
+            for (auto& [key, region] : m_regions)
+            {
+                add_regex(region->m_begin, region->match_capture());
+                add_regex(region->m_end, region->match_capture());
+                add_regex(region->m_recurse, region->match_capture());
+            }
+
+            MatchAdder{*this, buffer, cache}.add(range);
+            cache.ranges.reset(range);
+            cache.buffer_timestamp = buffer_timestamp;
+            cache.regions_timestamp = m_regions_timestamp;
+            return true;
+        }
+        else
+        {
+            bool modified = false;
+            if (cache.buffer_timestamp != buffer_timestamp)
+            {
+                auto modifs = compute_line_modifications(buffer, cache.buffer_timestamp);
+                update_changed_lines(buffer, modifs, cache);
+                cache.ranges.update(modifs);
+                cache.buffer_timestamp = buffer_timestamp;
+                modified = true;
+            }
+
+            MatchAdder matches{*this, buffer, cache};
+            cache.ranges.add_range(range, [&](const LineRange& range) {
+                if (range.begin == range.end)
+                    return;
+                matches.add(range);
+                modified = true;
+            });
+            return modified;
+        }
+    }
+
+    const RegionList& get_regions_for_range(const Buffer& buffer, BufferRange range)
+    {
+        Cache& cache = m_cache.get(buffer);
+        if (update_matches(cache, buffer, {range.begin.line, std::min(buffer.line_count(), range.end.line + 1)}))
+            cache.regions.clear();
+
+        auto it = cache.regions.find(range);
+        if (it != cache.regions.end())
+            return it->value;
+
+        RegionList& regions = cache.regions[range];
+        RegexMatchList empty_matches{};
+
+        for (auto begin = find_next_begin(cache, range.begin); begin; )
+        {
+            auto& [index, beg_it] = *begin;
+            auto& region = *m_regions.item(index).value;
+            auto& end_matches = cache.matches.get(RegexKey{region.m_end, region.match_capture()});
+            auto& recurse_matches = region.m_recurse.empty() ?
+                empty_matches : cache.matches.get(RegexKey{region.m_recurse, region.match_capture()});
+
+            auto end_it = find_matching_end(buffer, beg_it->end_coord(), end_matches, recurse_matches,
+                                            region.match_capture() ? beg_it->capture(buffer) : Optional<StringView>{});
+
+            if (end_it == end_matches.end() or end_it->end_coord() >= range.end) // region continue past range end
+            {
+                auto begin_coord = beg_it->begin_coord();
+                if (begin_coord < range.end)
+                    regions.push_back({begin_coord, range.end, &region});
+                break;
+            }
+
+            auto end_coord = end_it->end_coord();
+            regions.push_back({beg_it->begin_coord(), end_coord, &region});
+
+            // With empty begin and end matches (for example if the regexes
+            // are /"\K/ and /(?=")/), that case can happen, and would
+            // result in an infinite loop.
+            if (end_coord == beg_it->begin_coord())
+            {
+                kak_assert(beg_it->empty() and end_it->empty());
+                ++end_coord.column;
+            }
+            begin = find_next_begin(cache, end_coord);
+        }
+        return regions;
+    }
+
+    HashMap<String, UniquePtr<RegionHighlighter>, MemoryDomain::Highlight> m_regions;
+    HashMap<RegexKey, Regex> m_regexes;
     String m_default_region;
 
     size_t m_regions_timestamp = 0;
@@ -2358,7 +2426,7 @@ private:
 
 void setup_builtin_highlighters(HighlighterGroup& group)
 {
-    group.add_child("tabulations"_str, std::make_unique<TabulationHighlighter>());
+    group.add_child("tabulations"_str, make_unique_ptr<TabulationHighlighter>());
     group.add_child("unprintable"_str, make_highlighter(expand_unprintable));
     group.add_child("selections"_str,  make_highlighter(highlight_selections));
 }

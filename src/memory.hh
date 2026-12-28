@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <new>
-#include <utility>
 
 #include "assert.hh"
 #include "meta.hh"
@@ -33,7 +32,6 @@ enum class MemoryDomain
     Client,
     WordDB,
     Selections,
-    History,
     Remote,
     Events,
     Completion,
@@ -65,7 +63,6 @@ inline const char* domain_name(MemoryDomain domain)
         case MemoryDomain::Registers: return "Registers";
         case MemoryDomain::Client: return "Client";
         case MemoryDomain::Selections: return "Selections";
-        case MemoryDomain::History: return "History";
         case MemoryDomain::Remote: return "Remote";
         case MemoryDomain::Events: return "Events";
         case MemoryDomain::Completion: return "Completion";
@@ -133,13 +130,6 @@ constexpr bool operator==(const Allocator<T1, d1>&, const Allocator<T2, d2>&)
 {
     return d1 == d2;
 }
-
-template<typename T1, MemoryDomain d1, typename T2, MemoryDomain d2>
-constexpr bool operator!=(const Allocator<T1, d1>&, const Allocator<T2, d2>&)
-{
-    return d1 != d2;
-}
-
 
 constexpr MemoryDomain memory_domain(Meta::AnyType) { return MemoryDomain::Undefined; }
 

@@ -1,19 +1,17 @@
 #include "keymap_manager.hh"
 
-#include "array_view.hh"
 #include "assert.hh"
 #include "exception.hh"
-#include "string_utils.hh"
-
-#include <algorithm>
+#include "format.hh"
+#include "ranges.hh"
 
 namespace Kakoune
 {
 
 void KeymapManager::map_key(Key key, KeymapMode mode,
-                            KeyList mapping, String docstring)
+                            KeyList mapping, String docstring, bool atomic)
 {
-    m_mapping[KeyAndMode{key, mode}] = {std::move(mapping), std::move(docstring)};
+    m_mapping[KeyAndMode{key, mode}] = {std::move(mapping), std::move(docstring), atomic};
 }
 
 void KeymapManager::unmap_key(Key key, KeymapMode mode)
@@ -34,20 +32,13 @@ void KeymapManager::unmap_keys(KeymapMode mode)
     }
 }
 
-bool KeymapManager::is_mapped(Key key, KeymapMode mode) const
-{
-    return m_mapping.find(KeyAndMode{key, mode}) != m_mapping.end() or
-           (m_parent and m_parent->is_mapped(key, mode));
-}
-
-const KeymapManager::KeymapInfo&
+const KeymapManager::KeymapInfo*
 KeymapManager::get_mapping(Key key, KeymapMode mode) const
 {
     auto it = m_mapping.find(KeyAndMode{key, mode});
     if (it != m_mapping.end())
-        return it->value;
-    kak_assert(m_parent);
-    return m_parent->get_mapping(key, mode);
+        return &it->value;
+    return m_parent ? m_parent->get_mapping(key, mode) : nullptr;
 }
 
 KeymapManager::KeyList KeymapManager::get_mapped_keys(KeymapMode mode) const
@@ -65,7 +56,7 @@ KeymapManager::KeyList KeymapManager::get_mapped_keys(KeymapMode mode) const
 
 void KeymapManager::add_user_mode(String user_mode_name)
 {
-    auto modes = {"normal", "insert", "prompt", "menu", "goto", "view", "user", "object"};
+    auto modes = {"normal", "insert", "prompt", "menu", "goto", "view", "user", "object", "combine"};
 
     if (contains(modes, user_mode_name))
         throw runtime_error(format("'{}' is already a regular mode", user_mode_name));

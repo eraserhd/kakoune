@@ -20,7 +20,7 @@ hook global WinSetOption filetype=kotlin %{
   set-option window static_words %opt{kotlin_static_words}
 
   # cleanup trailing whitespaces when exiting insert mode
-  hook window ModeChange pop:insert:.* -group kotlin-trim-indent %{ try %{ execute-keys -draft <a-x>s^\h+$<ret>d } }
+  hook window ModeChange pop:insert:.* -group kotlin-trim-indent %{ try %{ execute-keys -draft xs^\h+$<ret>d } }
   hook window InsertChar \n -group kotlin-indent kotlin-insert-on-new-line
   hook window InsertChar \n -group kotlin-indent kotlin-indent-on-new-line
   hook window InsertChar \{ -group kotlin-indent kotlin-indent-on-opening-curly-brace
@@ -61,6 +61,14 @@ add-highlighter shared/kotlin/comment region /\* \*/ fill comment
 add-highlighter shared/kotlin/inline_documentation region /// $ fill documentation
 add-highlighter shared/kotlin/line_comment region // $ fill comment
 
+# Generics argument list: a -recurse region scopes the <...> argument list so
+# nested (List<Map<String,Int>>) and custom (List<MyCustom>) args are highlighted.
+# It is a group delegate: it colours exactly its children, so it re-includes the
+# < , > operators to keep real angle brackets operator-styled (see src/highlighters.cc).
+add-highlighter shared/kotlin/generics-args region -recurse '<' '<' '>' group
+add-highlighter shared/kotlin/generics-args/operators regex (,|<|>) 1:operator
+add-highlighter shared/kotlin/generics-args/argument regex \b([A-Za-z_]\w*) 1:type
+
 add-highlighter shared/kotlin/code/annotations regex @\w+\b|\b\w+@(?=\{) 0:meta
 add-highlighter shared/kotlin/code/identifiers regex \b(field|it)\b 1:variable
 add-highlighter shared/kotlin/code/fields      regex \.([A-Za-z_][\w]*)\s*?\. 1:type
@@ -77,15 +85,19 @@ add-highlighter shared/kotlin/character/ regex ('.{1})(.+)(') 2:meta
 add-highlighter shared/kotlin/code/methods     regex ::([A-Za-z_][\w]*)|\.([A-Za-z_][\w]*)\s*?[\(\{]|\.([A-Za-z_][\w]*)[\s\)\}>](?=[^\(\{]) 1:function 2:function 3:function
 
 # Test suite functions: fun `this is a valid character function test`()
-add-highlighter shared/kotlin/code/fun_tests   regex ^\h*?fun\s*?`(.[^<>\[\]\\\.]+?)`\h*?(?=\() 1:default+uF
+add-highlighter shared/kotlin/code/fun_tests   regex ^\h*?fun\s*?`(.[^<>:/\[\]\\\.]+?)`\h*?(?=\() 1:default+iuf
 add-highlighter shared/kotlin/code/delimiters  regex (\(|\)|\[|\]|\{|\}|\;|') 1:operator
 add-highlighter shared/kotlin/code/operators   regex (\+|-|\*|&|=|\\|\?|%|\|-|!|\||->|\.|,|<|>|:|\^|/) 1:operator
 add-highlighter shared/kotlin/code/numbers     regex \b((0(x|X)[0-9a-fA-F]*)|(([0-9]+\.?[0-9]*)|(\.[0-9]+))((e|E)(\+|-)?[0-9]+)?)([LlFf])?\b 0:value
 
-# Generics need improvement, as after a colon will match as a constant only.
-# val program: IOU = XXXX; val cat: DOG = XXXX. matches IOU or DOG as a
-# CONSTANT when it could be generics. See: https://regex101.com/r/VPO5LE/10
-add-highlighter shared/kotlin/code/constants_and_generics regex \b((?<==\h)\([A-Z][A-Z0-9_]+(?=[<:\;])|(?<!<)[A-Z][A-Z0-9_]+\b(?!<[>\)]))|\b((?<!=\s)(?<!\.)[A-Z]+\d*?(?![\(\;:])(?=[,\)>\s]))\b 1:meta 2:type
+# See: https://regex101.com/r/VsBomM/2
+# Negative lookbehinds keep constants out of type positions (name : TYPE):
+#   (?<!:\h) excludes colon-space (: Int)
+#   (?<!:)  excludes colon-run-on (:Int) and space-before-colon ( :Int)
+add-highlighter shared/kotlin/code/constants regex \b((?<==\h)\([A-Z][A-Z0-9_]+(?=[<:\;])|(?<!:\h)(?<!<)(?<!:)[A-Z][A-Z0-9_]+\b(?!<[>\)])) 1:meta
+# generics type name: identifier immediately before `<`.
+# The builtin `type` list (line 108) ends in `(?=[^<])`, so it deliberately skips identifiers before `<` — this recovers `List` in `List<Int>`.
+add-highlighter shared/kotlin/code/generics regex \b([A-Za-z_]\w*)(?=<) 1:type
 
 add-highlighter shared/kotlin/code/target regex @(delegate|field|file|get|param|property|receiver|set|setparam)(?=:) 0:meta
 add-highlighter shared/kotlin/code/soft   regex \b(by|catch|constructor|dynamic|finally|get|import|init|set|where)\b 1:keyword
@@ -108,7 +120,7 @@ add-highlighter shared/kotlin/code/discolour regex ^(package|import)(?S)(.+) 2:d
 # ‾‾‾‾‾‾‾‾
 define-command -hidden kotlin-insert-on-new-line %[
   # copy // comments prefix and following white spaces
-  try %{ execute-keys -draft <semicolon><c-s>k<a-x> s ^\h*\K/{2,}\h* <ret> y<c-o>P<esc> }
+  try %{ execute-keys -draft <semicolon><c-s>kx s ^\h*\K/{2,}\h* <ret> y<c-o>P<esc> }
 ]
 
 define-command -hidden kotlin-indent-on-new-line %~
@@ -116,19 +128,19 @@ define-command -hidden kotlin-indent-on-new-line %~
     # preserve previous line indent
     try %{ execute-keys -draft <semicolon>K<a-&> }
     # indent after lines ending with { or (
-    try %[ execute-keys -draft k<a-x> <a-k> [{(]\h*$ <ret> j<a-gt> ]
+    try %[ execute-keys -draft kx <a-k> [{(]\h*$ <ret> j<a-gt> ]
     # cleanup trailing white spaces on the previous line
-    try %{ execute-keys -draft k<a-x> s \h+$ <ret>d }
+    try %{ execute-keys -draft kx s \h+$ <ret>d }
     # align to opening paren of previous line
-    try %{ execute-keys -draft [( <a-k> \A\([^\n]+\n[^\n]*\n?\z <ret> s \A\(\h*.|.\z <ret> '<a-;>' & }
+    try %{ execute-keys -draft [( <a-k> \A\(\N+\n\N*\n?\z <ret> s \A\(\h*.|.\z <ret> '<a-;>' & }
     # indent after a pattern match on when/where statements
-    try %[ execute-keys -draft k<a-x> <a-k> ^\h*(when|where).*$ <ret> j<a-gt> ]
+    try %[ execute-keys -draft kx <a-k> ^\h*(when|where).*$ <ret> j<a-gt> ]
     # indent after term on an expression
-    try %[ execute-keys -draft k<a-x> <a-k> =\h*?$ <ret> j<a-gt> ]
+    try %[ execute-keys -draft kx <a-k> =\h*?$ <ret> j<a-gt> ]
     # indent after keywords
-    try %[ execute-keys -draft <semicolon><a-F>)MB <a-k> \A(catch|do|else|for|if|try|while)\h*\(.*\)\h*\n\h*\n?\z <ret> s \A|.\z <ret> 1<a-&>1<a-space><a-gt> ]
+    try %[ execute-keys -draft <semicolon><a-F>)MB <a-k> \A(catch|do|else|for|if|try|while)\h*\(.*\)\h*\n\h*\n?\z <ret> s \A|.\z <ret> 1<a-&>1<a-,><a-gt> ]
     # deindent closing brace(s) when after cursor
-    try %[ execute-keys -draft <a-x> <a-k> ^\h*[})] <ret> gh / [})] <ret> m <a-S> 1<a-&> ]
+    try %[ execute-keys -draft x <a-k> ^\h*[})] <ret> gh / [})] <ret> m <a-S> 1<a-&> ]
   >
 ~
 

@@ -1,5 +1,6 @@
 #include "commands.hh"
 
+#include "alias_registry.hh"
 #include "buffer.hh"
 #include "buffer_manager.hh"
 #include "buffer_utils.hh"
@@ -8,17 +9,23 @@
 #include "command_manager.hh"
 #include "completion.hh"
 #include "context.hh"
+#include "debug.hh"
 #include "event_manager.hh"
 #include "face_registry.hh"
 #include "file.hh"
 #include "hash_map.hh"
+#include "hook_manager.hh"
 #include "highlighter.hh"
 #include "highlighters.hh"
+#include "input_handler.hh"
 #include "insert_completer.hh"
+#include "keymap_manager.hh"
+#include "local_scope.hh"
 #include "normal.hh"
 #include "option_manager.hh"
 #include "option_types.hh"
 #include "parameters_parser.hh"
+#include "profile.hh"
 #include "ranges.hh"
 #include "ranked_match.hh"
 #include "regex.hh"
@@ -29,7 +36,6 @@
 #include "user_interface.hh"
 #include "window.hh"
 
-#include <functional>
 #include <utility>
 
 #include <sys/types.h>
@@ -56,14 +62,14 @@ Buffer* open_fifo(StringView name, StringView filename, Buffer::Flags flags, boo
     if (fd < 0)
        throw runtime_error(format("unable to open '{}'", filename));
 
-    return create_fifo_buffer(name.str(), fd, flags, scroll);
+    return create_fifo_buffer(name.str(), fd, flags, scroll ? AutoScroll::Yes : AutoScroll::No);
 }
 
 template<typename... Completers> struct PerArgumentCommandCompleter;
 
 template<> struct PerArgumentCommandCompleter<>
 {
-    Completions operator()(const Context&, CompletionFlags, CommandParameters,
+    Completions operator()(const Context&, CommandParameters,
                            size_t, ByteCount) const { return {}; }
 };
 
@@ -76,18 +82,18 @@ struct PerArgumentCommandCompleter<Completer, Rest...> : PerArgumentCommandCompl
       : PerArgumentCommandCompleter<Rest...>(std::forward<R>(rest)...),
         m_completer(std::forward<C>(completer)) {}
 
-    Completions operator()(const Context& context, CompletionFlags flags,
+    Completions operator()(const Context& context,
                            CommandParameters params, size_t token_to_complete,
-                           ByteCount pos_in_token) const
+                           ByteCount pos_in_token)
     {
         if (token_to_complete == 0)
         {
             const String& arg = token_to_complete < params.size() ?
                                 params[token_to_complete] : String();
-            return m_completer(context, flags, arg, pos_in_token);
+            return m_completer(context, arg, pos_in_token);
         }
         return PerArgumentCommandCompleter<Rest...>::operator()(
-            context, flags, params.subrange(1),
+            context, params.subrange(1),
             token_to_complete-1, pos_in_token);
     }
 
@@ -105,8 +111,8 @@ template<typename Completer>
 auto add_flags(Completer completer, Completions::Flags completions_flags)
 {
     return [completer=std::move(completer), completions_flags]
-           (const Context& context, CompletionFlags flags, const String& prefix, ByteCount cursor_pos) {
-        Completions res = completer(context, flags, prefix, cursor_pos);
+           (const Context& context, StringView prefix, ByteCount cursor_pos) {
+        Completions res = completer(context, prefix, cursor_pos);
         res.flags |= completions_flags;
         return res;
     };
@@ -120,20 +126,40 @@ auto menu(Completer completer)
 
 template<bool menu>
 auto filename_completer = make_completer(
-    [](const Context& context, CompletionFlags flags, const String& prefix, ByteCount cursor_pos)
+    [](const Context& context, StringView prefix, ByteCount cursor_pos)
     { return Completions{ 0_byte, cursor_pos,
                           complete_filename(prefix,
                                             context.options()["ignored_files"].get<Regex>(),
                                             cursor_pos, FilenameFlags::Expand),
                                             menu ? Completions::Flags::Menu : Completions::Flags::None}; });
 
+template<bool menu>
+auto filename_arg_completer =
+    [](const Context& context, StringView prefix, ByteCount cursor_pos) -> Completions
+    { return { 0_byte, cursor_pos,
+               complete_filename(prefix,
+                                 context.options()["ignored_files"].get<Regex>(),
+                                 cursor_pos, FilenameFlags::OnlyDirectories),
+               menu ? Completions::Flags::Menu : Completions::Flags::None }; };
+
+auto client_arg_completer =
+    [](const Context& context, StringView prefix, ByteCount cursor_pos) -> Completions
+    { return { 0_byte, cursor_pos,
+               ClientManager::instance().complete_client_name(prefix, cursor_pos),
+               Completions::Flags::Menu }; };
+
+auto arg_completer = [](auto candidates) -> PromptCompleter {
+    return [=](const Context& context, StringView prefix, ByteCount cursor_pos) -> Completions {
+        return Completions{ 0_byte, cursor_pos, complete(prefix, cursor_pos, candidates), Completions::Flags::Menu };
+    };
+};
+
 template<bool ignore_current = false>
-static Completions complete_buffer_name(const Context& context, CompletionFlags flags,
-                                        StringView prefix, ByteCount cursor_pos)
+static Completions complete_buffer_name(const Context& context, StringView prefix, ByteCount cursor_pos)
 {
     struct RankedMatchAndBuffer : RankedMatch
     {
-        RankedMatchAndBuffer(RankedMatch  m, const Buffer* b)
+        RankedMatchAndBuffer(RankedMatch m, const Buffer* b)
             : RankedMatch{std::move(m)}, buffer{b} {}
 
         using RankedMatch::operator==;
@@ -178,8 +204,8 @@ template<typename Func>
 auto make_single_word_completer(Func&& func)
 {
     return make_completer(
-        [func = std::move(func)](const Context& context, CompletionFlags flags,
-               const String& prefix, ByteCount cursor_pos) -> Completions {
+        [func = std::move(func)](const Context& context,
+               StringView prefix, ByteCount cursor_pos) -> Completions {
             auto candidate = { func(context) };
             return { 0_byte, cursor_pos, complete(prefix, cursor_pos, candidate) }; });
 }
@@ -189,129 +215,192 @@ const ParameterDesc single_param{ {}, ParameterDesc::Flags::None, 1, 1 };
 const ParameterDesc single_optional_param{ {}, ParameterDesc::Flags::None, 0, 1 };
 const ParameterDesc double_params{ {}, ParameterDesc::Flags::None, 2, 2 };
 
-static constexpr auto scopes = { "global", "buffer", "window" };
-
-static Completions complete_scope(const Context&, CompletionFlags,
-                                  const String& prefix, ByteCount cursor_pos)
+static Completions complete_scope(const Context&,
+                                  StringView prefix, ByteCount cursor_pos)
 {
+   static constexpr StringView scopes[] = { "global", "buffer", "window", "local"};
+   return { 0_byte, cursor_pos, complete(prefix, cursor_pos, scopes) };
+}
+
+static Completions complete_scope_including_current(const Context&,
+                                  StringView prefix, ByteCount cursor_pos)
+{
+   static constexpr StringView scopes[] = { "global", "buffer", "window", "local", "current" };
+   return { 0_byte, cursor_pos, complete(prefix, cursor_pos, scopes) };
+}
+
+static Completions complete_scope_no_global(const Context&,
+                                            StringView prefix, ByteCount cursor_pos)
+{
+   static constexpr StringView scopes[] = { "buffer", "window", "local", "current" };
    return { 0_byte, cursor_pos, complete(prefix, cursor_pos, scopes) };
 }
 
 
-static Completions complete_command_name(const Context& context, CompletionFlags,
-                                         const String& prefix, ByteCount cursor_pos)
+static Completions complete_command_name(const Context& context,
+                                         StringView prefix, ByteCount cursor_pos)
 {
    return CommandManager::instance().complete_command_name(
        context, prefix.substr(0, cursor_pos));
 }
 
-static Completions complete_alias_name(const Context& context, CompletionFlags,
-                                       const String& prefix, ByteCount cursor_pos)
+struct AsyncShellScript
 {
-   return { 0_byte, cursor_pos, complete(prefix, cursor_pos,
-                                           context.aliases().flatten_aliases()
-                                         | transform(&HashItem<String, String>::key)) };
-}
-
-struct ShellScriptCompleter
-{
-    ShellScriptCompleter(String shell_script,
-                         Completions::Flags flags = Completions::Flags::None)
+    AsyncShellScript(String shell_script,
+                     Completions::Flags flags = Completions::Flags::None)
       : m_shell_script{std::move(shell_script)}, m_flags(flags) {}
 
-    Completions operator()(const Context& context, CompletionFlags flags,
-                           CommandParameters params, size_t token_to_complete,
-                           ByteCount pos_in_token)
+    AsyncShellScript(const AsyncShellScript& other) : m_shell_script{other.m_shell_script}, m_flags(other.m_flags) {}
+    AsyncShellScript& operator=(const AsyncShellScript& other) {  m_shell_script = other.m_shell_script; m_flags = other.m_flags; return *this; }
+
+protected:
+    void spawn_script(const Context& context, const ShellContext& shell_context, auto&& handle_line)
     {
-        if (flags & CompletionFlags::Fast) // no shell on fast completion
-            return Completions{};
-
-        ShellContext shell_context{
-            params,
-            { { "token_to_complete", to_string(token_to_complete) },
-              { "pos_in_token",      to_string(pos_in_token) } }
-        };
-        String output = ShellManager::instance().eval(m_shell_script, context, {},
-                                                      ShellManager::Flags::WaitForStdout,
-                                                      shell_context).first;
-        CandidateList candidates;
-        for (auto&& candidate : output | split<StringView>('\n'))
-            candidates.push_back(candidate.str());
-
-        return {0_byte, pos_in_token, std::move(candidates), m_flags};
+        m_handle_line = handle_line;
+        m_running_script.emplace(ShellManager::instance().spawn(m_shell_script, context, false, shell_context));
+        m_watcher.emplace((int)m_running_script->out, FdEvents::Read, EventMode::Urgent,
+                          [this, &input_handler=context.input_handler()](auto&&... args) { read_stdout(input_handler); });
     }
-private:
+
+    void read_stdout(InputHandler& input_handler)
+    {
+        char buffer[2048];
+        bool closed = false;
+        int fd = (int)m_running_script->out;
+        while (fd_readable(fd))
+        {
+            int size = read(fd, buffer, sizeof(buffer));
+            if (size == 0)
+            {
+                closed = true;
+                break;
+            }
+            m_stdout_buffer.insert(m_stdout_buffer.end(), buffer, buffer + size);
+        }
+        auto end = closed ? m_stdout_buffer.end() : find(m_stdout_buffer | reverse(), '\n').base();
+        for (auto c : ArrayView(m_stdout_buffer.begin(), end) | split<StringView>('\n')
+                                                              | filter([](auto s) { return not s.empty(); }))
+            m_handle_line(c);
+
+        m_stdout_buffer.erase(m_stdout_buffer.begin(), end);
+
+        input_handler.refresh_ifn();
+        if (closed)
+        {
+            m_running_script.reset();
+            m_watcher.reset();
+            m_handle_line = {};
+        }
+    }
+
     String m_shell_script;
+    Optional<Shell> m_running_script;
+    Optional<FDWatcher> m_watcher;
+    Vector<char, MemoryDomain::Completion> m_stdout_buffer;
+    Function<void (StringView)> m_handle_line;
     Completions::Flags m_flags;
 };
 
-struct ShellCandidatesCompleter
+struct ShellScriptCompleter : AsyncShellScript
 {
-    ShellCandidatesCompleter(String shell_script,
-                             Completions::Flags flags = Completions::Flags::None)
-      : m_shell_script{std::move(shell_script)}, m_flags(flags) {}
+    using AsyncShellScript::AsyncShellScript;
 
-    Completions operator()(const Context& context, CompletionFlags flags,
+    Completions operator()(const Context& context,
                            CommandParameters params, size_t token_to_complete,
                            ByteCount pos_in_token)
     {
-        if (flags & CompletionFlags::Start)
-            m_token = -1;
+        CandidateList candidates;
+        if (m_last_token != token_to_complete or pos_in_token != m_last_pos_in_token)
+        {
+            ShellContext shell_context{
+                params,
+                { { "token_to_complete", to_string(token_to_complete) },
+                  { "pos_in_token",      to_string(pos_in_token) } }
+            };
+            spawn_script(context, shell_context, [this](StringView line) { m_candidates.push_back(line.str()); });
 
-        if (m_token != token_to_complete)
+            candidates = std::move(m_candidates); // avoid completion menu flicker by keeping the previous result visible
+            m_candidates.clear();
+            m_last_token = token_to_complete;
+            m_last_pos_in_token = pos_in_token;
+        }
+        else
+            candidates = m_candidates;
+
+        return {0_byte, pos_in_token, std::move(candidates), m_flags};
+    }
+
+private:
+    CandidateList m_candidates;
+    int m_last_token = -1;
+    ByteCount m_last_pos_in_token = -1;
+};
+
+struct ShellCandidatesCompleter : AsyncShellScript
+{
+    using AsyncShellScript::AsyncShellScript;
+
+    Completions operator()(const Context& context,
+                           CommandParameters params, size_t token_to_complete,
+                           ByteCount pos_in_token)
+    {
+        if (m_last_token != token_to_complete)
         {
             ShellContext shell_context{
                 params,
                 { { "token_to_complete", to_string(token_to_complete) } }
             };
-            String output = ShellManager::instance().eval(m_shell_script, context, {},
-                                                          ShellManager::Flags::WaitForStdout,
-                                                          shell_context).first;
+            spawn_script(context, shell_context, [this](StringView line) { m_candidates.emplace_back(line.str(), used_letters(line)); });
             m_candidates.clear();
-            for (auto c : output | split<StringView>('\n'))
-                m_candidates.emplace_back(c.str(), used_letters(c));
-            m_token = token_to_complete;
+            m_last_token = token_to_complete;
         }
+        return rank_candidates(params[token_to_complete].substr(0, pos_in_token));
+    }
 
-        StringView query = params[token_to_complete].substr(0, pos_in_token);
+private:
+    Completions rank_candidates(StringView query)
+    {
         UsedLetters query_letters = used_letters(query);
         Vector<RankedMatch> matches;
-        for (const auto& candidate : m_candidates)
+        for (auto&& [i, candidate] : m_candidates | enumerate())
         {
-            if (RankedMatch match{candidate.first, candidate.second, query, query_letters})
-                matches.push_back(match);
+            if (RankedMatch m{candidate.first, candidate.second, query, query_letters})
+            {
+                m.set_input_sequence_number(i);
+                matches.push_back(m);
+            }
         }
 
         constexpr size_t max_count = 100;
         CandidateList res;
         // Gather best max_count matches
-        for_n_best(matches, max_count, [](auto& lhs, auto& rhs) { return rhs < lhs; },
-                   [&] (const RankedMatch& m) {
+        for_n_best(matches, max_count, [](auto& lhs, auto& rhs) { return rhs < lhs; }, [&] (const RankedMatch& m) {
             if (not res.empty() and res.back() == m.candidate())
                 return false;
             res.push_back(m.candidate().str());
             return true;
         });
 
-        return Completions{0_byte, pos_in_token, std::move(res), m_flags};
+        return Completions{0_byte, query.length(), std::move(res), m_flags};
     }
 
-private:
-    String m_shell_script;
     Vector<std::pair<String, UsedLetters>, MemoryDomain::Completion> m_candidates;
-    int m_token = -1;
-    Completions::Flags m_flags;
+    int m_last_token = -1;
 };
 
 template<typename Completer>
 struct PromptCompleterAdapter
 {
-    PromptCompleterAdapter(Completer completer) : m_completer{completer} {}
+    PromptCompleterAdapter(Completer completer) : m_completer{std::move(completer)} {}
 
-    Completions operator()(const Context& context, CompletionFlags flags,
-                           StringView prefix, ByteCount cursor_pos)
+    operator PromptCompleter() &&
     {
-        return m_completer(context, flags, {String{String::NoCopy{}, prefix}}, 0, cursor_pos);
+        if (not m_completer)
+            return {};
+        return [completer=std::move(m_completer)](const Context& context,
+                                                  StringView prefix, ByteCount cursor_pos) {
+            return completer(context, {String{String::NoCopy{}, prefix}}, 0, cursor_pos);
+        };
     }
 
 private:
@@ -326,6 +415,8 @@ Scope* get_scope_ifp(StringView scope, const Context& context)
         return &context.buffer();
     else if (prefix_match("window", scope))
         return &context.window();
+    else if (prefix_match("local", scope))
+        return context.local_scope();
     else if (prefix_match(scope, "buffer="))
         return &BufferManager::instance().get_buffer(scope.substr(7_byte));
     return nullptr;
@@ -376,7 +467,7 @@ void edit(const ParametersParser& parser, Context& context, const ShellContext&)
         {
             if (buffer != nullptr and force_reload)
                 buffer_manager.delete_buffer(*buffer);
-            buffer = create_buffer_from_string(std::move(name), flags, {});
+            buffer = create_buffer_from_string(name, flags, {});
         }
         else if (buffer->flags() & Buffer::Flags::File)
             throw runtime_error(format("buffer '{}' exists but is not a scratch buffer", name));
@@ -394,8 +485,7 @@ void edit(const ParametersParser& parser, Context& context, const ShellContext&)
             buffer = parser.get_switch("existing") ? open_file_buffer(name, flags)
                                                    : open_or_create_file_buffer(name, flags);
             if (buffer->flags() & Buffer::Flags::New)
-                context.print_status({ format("new file '{}'", name),
-                                       context.faces()["StatusLine"] });
+                context.print_status({format("new file '{}'", name), context.faces()["StatusLine"]});
         }
 
         buffer->flags() &= ~Buffer::Flags::NoHooks;
@@ -432,12 +522,12 @@ void edit(const ParametersParser& parser, Context& context, const ShellContext&)
 }
 
 ParameterDesc edit_params{
-    { { "existing", { false, "fail if the file does not exist, do not open a new file" } },
-      { "scratch",  { false, "create a scratch buffer, not linked to a file" } },
-      { "debug",    { false, "create buffer as debug output" } },
-      { "fifo",     { true,  "create a buffer reading its content from a named fifo" } },
-      { "readonly", { false, "create a buffer in readonly mode" } },
-      { "scroll",   { false, "place the initial cursor so that the fifo will scroll to show new data" } } },
+    { { "existing", { {}, "fail if the file does not exist, do not open a new file" } },
+      { "scratch",  { {}, "create a scratch buffer, not linked to a file" } },
+      { "debug",    { {}, "create buffer as debug output" } },
+      { "fifo",     { {filename_arg_completer<true>},  "create a buffer reading its content from a named fifo" } },
+      { "readonly", { {}, "create a buffer in readonly mode" } },
+      { "scroll",   { {}, "place the initial cursor so that the fifo will scroll to show new data" } } },
       ParameterDesc::Flags::None, 0, 3
 };
 const CommandDesc edit_cmd = {
@@ -463,13 +553,21 @@ const CommandDesc force_edit_cmd = {
     edit<true>
 };
 
-const ParameterDesc write_params{
+const ParameterDesc write_params = {
     {
-        { "sync", { false, "force the synchronization of the file onto the filesystem" } },
-        { "method", { true, "explicit writemethod (replace|overwrite)" } },
-        { "force", { false, "Allow overwriting existing file with explicit filename" } },
+        { "sync", { {}, "force the synchronization of the file onto the filesystem" } },
+        { "method", { {arg_completer(Array{"replace", "overwrite"})}, "explicit writemethod (replace|overwrite)" } },
+        { "force", { {}, "Allow overwriting existing file with explicit filename" } }
     },
-    ParameterDesc::Flags::SwitchesOnlyAtStart, 0, 1
+    ParameterDesc::Flags::None, 0, 1
+};
+
+const ParameterDesc write_params_except_force = {
+    {
+        { "sync", { {}, "force the synchronization of the file onto the filesystem" } },
+        { "method", { {arg_completer(Array{"replace", "overwrite"})}, "explicit writemethod (replace|overwrite)" } },
+    },
+    ParameterDesc::Flags::None, 0, 1
 };
 
 auto parse_write_method(StringView str)
@@ -486,26 +584,31 @@ void do_write_buffer(Context& context, Optional<String> filename, WriteFlags fla
     Buffer& buffer = context.buffer();
     const bool is_file = (bool)(buffer.flags() & Buffer::Flags::File);
 
-    if (not filename and !is_file)
+    if (not filename and not is_file)
         throw runtime_error("cannot write a non file buffer without a filename");
 
     const bool is_readonly = (bool)(context.buffer().flags() & Buffer::Flags::ReadOnly);
     // if the buffer is in read-only mode and we try to save it directly
     // or we try to write to it indirectly using e.g. a symlink, throw an error
     if (is_file and is_readonly and
-        (not filename or real_path(*filename) == buffer.name()))
+        (not filename or real_path(*filename) == buffer.filename()))
         throw runtime_error("cannot overwrite the buffer when in readonly mode");
 
-    auto effective_filename = filename ? parse_filename(*filename) : buffer.name();
+    auto effective_filename = filename ? parse_filename(*filename) : buffer.filename();
     if (filename and not (flags & WriteFlags::Force) and
-        real_path(effective_filename) != buffer.name() and
+        real_path(effective_filename) != buffer.filename() and
         regular_file_exists(effective_filename))
         throw runtime_error("cannot overwrite existing file without -force");
 
     auto method = write_method.value_or_compute([&] { return context.options()["writemethod"].get<WriteMethod>(); });
 
     context.hooks().run_hook(Hook::BufWritePre, effective_filename, context);
-    write_buffer_to_file(buffer, effective_filename, method, flags);
+    BusyIndicator busy_indicator{context, [&](std::chrono::seconds elapsed) {
+        return DisplayLine{format("waiting while writing buffer '{}' ({}s)", buffer.filename(), elapsed.count()),
+                           context.faces()["Information"]};
+    }};
+    FinalEol finaleol = context.options()["finaleol"].get<FinalEol>();
+    write_buffer_to_file(buffer, effective_filename, method, flags, finaleol);
     context.hooks().run_hook(Hook::BufWritePost, effective_filename, context);
 }
 
@@ -536,7 +639,7 @@ const CommandDesc force_write_cmd = {
     "w!",
     "write! [<switches>] [<filename>]: write the current buffer to its file "
     "or to <filename> if specified, even when the file is write protected",
-    write_params,
+    write_params_except_force,
     CommandFlags::None,
     CommandHelper{},
     filename_completer<false>,
@@ -555,11 +658,15 @@ void write_all_buffers(const Context& context, bool sync = false, Optional<Write
         if ((buffer->flags() & Buffer::Flags::File) and
             ((buffer->flags() & Buffer::Flags::New) or
              buffer->is_modified())
-            and !(buffer->flags() & Buffer::Flags::ReadOnly))
+            and not (buffer->flags() & Buffer::Flags::ReadOnly))
         {
             auto method = write_method.value_or_compute([&] { return context.options()["writemethod"].get<WriteMethod>(); });
             auto flags = sync ? WriteFlags::Sync : WriteFlags::None;
             buffer->run_hook_in_own_context(Hook::BufWritePre, buffer->name(), context.name());
+            BusyIndicator busy_indicator{context, [&](std::chrono::seconds elapsed) {
+                return DisplayLine{format("waiting while writing buffer ({}s)", elapsed.count()),
+                                   context.faces()["Information"]};
+            }};
             write_buffer_to_file(*buffer, buffer->name(), method, flags);
             buffer->run_hook_in_own_context(Hook::BufWritePost, buffer->name(), context.name());
         }
@@ -571,7 +678,7 @@ const CommandDesc write_all_cmd = {
     "wa",
     "write-all [<switches>]: write all changed buffers that are associated to a file",
     ParameterDesc{
-        write_params.switches,
+        write_params_except_force.switches,
         ParameterDesc::Flags::None, 0, 0
     },
     CommandFlags::None,
@@ -584,9 +691,9 @@ const CommandDesc write_all_cmd = {
     }
 };
 
-static void ensure_all_buffers_are_saved()
+static void ensure_all_buffers_are_saved(Context& context)
 {
-    auto is_modified = [](const std::unique_ptr<Buffer>& buf) {
+    auto is_modified = [](const UniquePtr<Buffer>& buf) {
         return (buf->flags() & Buffer::Flags::File) and buf->is_modified();
     };
 
@@ -595,11 +702,17 @@ static void ensure_all_buffers_are_saved()
     if (it == end)
         return;
 
+    if (not context.buffer().is_modified())
+    {
+        context.push_jump();
+        context.change_buffer(**it);
+    }
+
     String message = format("{} modified buffers remaining: [",
                             std::count_if(it, end, is_modified));
     while (it != end)
     {
-        message += (*it)->name();
+        message += (*it)->display_name();
         it = std::find_if(it+1, end, is_modified);
         message += (it != end) ? ", " : "]";
     }
@@ -612,7 +725,7 @@ void kill(const ParametersParser& parser, Context& context, const ShellContext&)
     auto& client_manager = ClientManager::instance();
 
     if (not force)
-        ensure_all_buffers_are_saved();
+        ensure_all_buffers_are_saved(context);
 
     const int status = parser.positional_count() > 0 ? str_to_int(parser[0]) : 0;
     while (not client_manager.empty())
@@ -646,11 +759,22 @@ const CommandDesc force_kill_cmd = {
     kill<true>
 };
 
+const CommandDesc daemonize_session_cmd = {
+    "daemonize-session",
+    nullptr,
+    "daemonize-session: set the session server not to quit on last client exit",
+    { {} },
+    CommandFlags::None,
+    CommandHelper{},
+    CommandCompleter{},
+    [](const ParametersParser&, Context&, const ShellContext&) { Server::instance().daemonize(); }
+};
+
 template<bool force>
 void quit(const ParametersParser& parser, Context& context, const ShellContext&)
 {
     if (not force and ClientManager::instance().count() == 1 and not Server::instance().is_daemon())
-        ensure_all_buffers_are_saved();
+        ensure_all_buffers_are_saved(context);
 
     const int status = parser.positional_count() > 0 ? str_to_int(parser[0]) : 0;
     ClientManager::instance().remove_client(context.client(), true, status);
@@ -696,9 +820,9 @@ void write_quit(const ParametersParser& parser, Context& context,
 const CommandDesc write_quit_cmd = {
     "write-quit",
     "wq",
-    "write-quit [-sync] [<exit status>]: write current buffer and quit current client. "
+    "write-quit [<switches>] [<exit status>]: write current buffer and quit current client. "
     "An optional integer parameter can set the client exit status",
-    write_params,
+    write_params_except_force,
     CommandFlags::None,
     CommandHelper{},
     CommandCompleter{},
@@ -708,9 +832,9 @@ const CommandDesc write_quit_cmd = {
 const CommandDesc force_write_quit_cmd = {
     "write-quit!",
     "wq!",
-    "write-quit! [-sync] [<exit status>] write: current buffer and quit current client, even if other buffers are not saved. "
+    "write-quit! [<switches>] [<exit status>] write: current buffer and quit current client, even if other buffers are not saved. "
     "An optional integer parameter can set the client exit status",
-    write_params,
+    write_params_except_force,
     CommandFlags::None,
     CommandHelper{},
     CommandCompleter{},
@@ -720,9 +844,9 @@ const CommandDesc force_write_quit_cmd = {
 const CommandDesc write_all_quit_cmd = {
     "write-all-quit",
     "waq",
-    "write-all-quit [-sync] [<exit status>]: write all buffers associated to a file and quit current client. "
+    "write-all-quit [<switches>] [<exit status>]: write all buffers associated to a file and quit current client. "
     "An optional integer parameter can set the client exit status.",
-    write_params,
+    write_params_except_force,
     CommandFlags::None,
     CommandHelper{},
     CommandCompleter{},
@@ -739,13 +863,21 @@ const CommandDesc buffer_cmd = {
     "buffer",
     "b",
     "buffer <name>: set buffer to edit in current client",
-    single_param,
+    {
+        { { "matching", { {}, "treat the argument as a regex" } } },
+        ParameterDesc::Flags::None, 1, 1
+    },
     CommandFlags::None,
     CommandHelper{},
     make_completer(menu(complete_buffer_name<true>)),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
-        Buffer& buffer = BufferManager::instance().get_buffer(parser[0]);
+        Buffer& buffer = parser.get_switch("matching") ? BufferManager::instance().get_buffer_matching(
+                                                             [re=Regex{parser[0]}](Buffer& buffer) {
+                                                                auto name = buffer.name();
+                                                                return regex_match(name.begin(), name.end(), re);
+                                                             })
+                                                       : BufferManager::instance().get_buffer(parser[0]);
         if (&buffer != &context.buffer())
         {
             context.push_jump();
@@ -759,7 +891,7 @@ void cycle_buffer(const ParametersParser& parser, Context& context, const ShellC
 {
     Buffer* oldbuf = &context.buffer();
     auto it = find_if(BufferManager::instance(),
-                      [oldbuf](const std::unique_ptr<Buffer>& lhs)
+                      [oldbuf](const UniquePtr<Buffer>& lhs)
                       { return lhs.get() == oldbuf; });
     kak_assert(it != BufferManager::instance().end());
 
@@ -817,7 +949,7 @@ void delete_buffer(const ParametersParser& parser, Context& context, const Shell
     BufferManager& manager = BufferManager::instance();
     Buffer& buffer = parser.positional_count() == 0 ? context.buffer() : manager.get_buffer(parser[0]);
     if (not force and (buffer.flags() & Buffer::Flags::File) and buffer.is_modified())
-        throw runtime_error(format("buffer '{}' is modified", buffer.name()));
+        throw runtime_error(format("buffer '{}' is modified", buffer.display_name()));
 
     manager.delete_buffer(buffer);
     context.forget_buffer(buffer);
@@ -852,8 +984,8 @@ const CommandDesc rename_buffer_cmd = {
     "rename-buffer <name>: change current buffer name",
     ParameterDesc{
         {
-            { "scratch",  { false, "convert a file buffer to a scratch buffer" } },
-            { "file",  { false, "convert a scratch buffer to a file buffer" } }
+            { "scratch",  { {}, "convert a file buffer to a scratch buffer" } },
+            { "file",  { {}, "convert a scratch buffer to a file buffer" } }
         },
         ParameterDesc::Flags::None, 1, 1
     },
@@ -882,7 +1014,7 @@ static constexpr auto highlighter_scopes = { "global/", "buffer/", "window/", "s
 
 template<bool add>
 Completions highlighter_cmd_completer(
-    const Context& context, CompletionFlags flags, CommandParameters params,
+    const Context& context, CommandParameters params,
     size_t token_to_complete, ByteCount pos_in_token)
 {
     if (token_to_complete == 0)
@@ -891,7 +1023,8 @@ Completions highlighter_cmd_completer(
         StringView path = params[0];
         auto sep_it = find(path, '/');
         if (sep_it == path.end())
-           return { 0_byte, pos_in_token, complete(path, pos_in_token, highlighter_scopes) };
+           return { 0_byte, pos_in_token, complete(path, pos_in_token, highlighter_scopes),
+                    Completions::Flags::Menu };
 
         StringView scope{path.begin(), sep_it};
         HighlighterGroup* root = nullptr;
@@ -908,44 +1041,43 @@ Completions highlighter_cmd_completer(
     else if (add and token_to_complete == 1)
     {
         StringView name = params[1];
-        return { 0_byte, name.length(), complete(name, pos_in_token, HighlighterRegistry::instance() | transform(&HighlighterRegistry::Item::key)) };
+        return { 0_byte, name.length(), complete(name, pos_in_token, HighlighterRegistry::instance() | transform(&HighlighterRegistry::Item::key)),
+                 Completions::Flags::Menu };
     }
     else
         return {};
 }
 
-Highlighter& get_highlighter(const Context& context, StringView path)
+static std::pair<HighlighterGroup&, Highlighter&> get_highlighter(const Context& context, StringView path)
 {
     if (not path.empty() and path.back() == '/')
         path = path.substr(0_byte, path.length() - 1);
 
     auto sep_it = find(path, '/');
+    if (path.starts_with("buffer="))
+    {
+        auto& buffer_manager = BufferManager::instance();
+        while (sep_it != path.end() and not buffer_manager.get_buffer_ifp({path.begin()+7, sep_it}))
+            sep_it = std::find(sep_it+1, path.end(), '/');
+    }
+
     StringView scope{path.begin(), sep_it};
     auto* root = (scope == "shared") ? static_cast<HighlighterGroup*>(&SharedHighlighters::instance())
                                      : static_cast<HighlighterGroup*>(&get_scope(scope, context).highlighters().group());
     if (sep_it != path.end())
-        return root->get_child(StringView{sep_it+1, path.end()});
-    return *root;
+        return {*root, root->get_child(StringView{sep_it+1, path.end()})};
+    return {*root, *root};
 }
 
-static void redraw_relevant_clients(Context& context, StringView highlighter_path)
+static void redraw_relevant_clients(Context& context, HighlighterGroup& root)
 {
-    StringView scope{highlighter_path.begin(), find(highlighter_path, '/')};
-    if (scope == "window")
-        context.window().force_redraw();
-    else if (scope == "buffer" or prefix_match(scope, "buffer="))
+    for (auto&& client : ClientManager::instance())
     {
-        auto& buffer = scope == "buffer" ? context.buffer() : BufferManager::instance().get_buffer(scope.substr(7_byte));
-        for (auto&& client : ClientManager::instance())
-        {
-            if (&client->context().buffer() == &buffer)
-                client->context().window().force_redraw();
-        }
-    }
-    else
-    {
-        for (auto&& client : ClientManager::instance())
-            client->context().window().force_redraw();
+        if (&root == &SharedHighlighters::instance() or
+            &root == &GlobalScope::instance().highlighters().group() or
+            &root == &client->context().buffer().highlighters().group() or
+            &root == &client->context().window().highlighters().group())
+            client->force_redraw();
     }
 }
 
@@ -955,16 +1087,20 @@ const CommandDesc arrange_buffers_cmd = {
     "arrange-buffers <buffer>...: reorder the buffers in the buffers list\n"
     "    the named buffers will be moved to the front of the buffer list, in the order given\n"
     "    buffers that do not appear in the parameters will remain at the end of the list, keeping their current order",
-    ParameterDesc{{}, ParameterDesc::Flags::None, 1},
+    ParameterDesc{
+        { { "back", { {}, "place the named buffers at the back, rather than the front, of the buffer list" } }, },
+        ParameterDesc::Flags::None, 1
+    },
     CommandFlags::None,
     CommandHelper{},
-    [](const Context& context, CompletionFlags flags, CommandParameters params, size_t, ByteCount cursor_pos)
+    [](const Context& context, CommandParameters params, size_t, ByteCount cursor_pos)
     {
-        return complete_buffer_name<false>(context, flags, params.back(), cursor_pos);
+        return menu(complete_buffer_name<false>)(context, params.back(), cursor_pos);
     },
     [](const ParametersParser& parser, Context&, const ShellContext&)
     {
-        BufferManager::instance().arrange_buffers(parser.positionals_from(0));
+        const auto to_back = (bool)parser.get_switch("back");
+        BufferManager::instance().arrange_buffers(parser.positionals_from(0), to_back);
     }
 };
 
@@ -975,7 +1111,7 @@ const CommandDesc add_highlighter_cmd = {
     "    <path> is a '/' delimited path or the parent highlighter, starting with either\n"
     "   'global', 'buffer', 'window' or 'shared', if <name> is empty, it will be autogenerated",
     ParameterDesc{
-        { { "override", { false, "replace existing highlighter with same path if it exists" } }, },
+        { { "override", { {}, "replace existing highlighter with same path if it exists" } }, },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 2
     },
     CommandFlags::None,
@@ -1027,11 +1163,11 @@ const CommandDesc add_highlighter_cmd = {
         };
 
         String name{slash.base(), path.end()};
-        Highlighter& parent = get_highlighter(context, {path.begin(), slash.base() - 1});
+        auto [root, parent] = get_highlighter(context, {path.begin(), slash.base() - 1});
         parent.add_child(name.empty() ? auto_name(parser.positionals_from(1)) : std::move(name),
                          it->value.factory(highlighter_params, &parent), (bool)parser.get_switch("override"));
 
-        redraw_relevant_clients(context, path);
+        redraw_relevant_clients(context, root);
     }
 };
 
@@ -1053,13 +1189,13 @@ const CommandDesc remove_highlighter_cmd = {
         auto sep_it = find(rev_path, '/');
         if (sep_it == rev_path.end())
             return;
-        get_highlighter(context, {path.begin(), sep_it.base()}).remove_child({sep_it.base(), path.end()});
-        redraw_relevant_clients(context, path);
+        auto [root, parent] = get_highlighter(context, {path.begin(), sep_it.base()});
+        parent.remove_child({sep_it.base(), path.end()});
+        redraw_relevant_clients(context, root);
     }
 };
 
-static Completions complete_hooks(const Context&, CompletionFlags,
-                                  const String& prefix, ByteCount cursor_pos)
+static Completions complete_hooks(const Context&, StringView prefix, ByteCount cursor_pos)
 {
     return { 0_byte, cursor_pos, complete(prefix, cursor_pos, enum_desc(Meta::Type<Hook>{}) | transform(&EnumDesc<Hook>::name)) };
 }
@@ -1075,18 +1211,14 @@ const CommandDesc add_hook_cmd = {
     "            (and any window for that buffer)\n"
     "  * window: hook is executed only for the current window\n",
     ParameterDesc{
-        { { "group", { true, "set hook group, see remove-hooks" } },
-          { "always", { false, "run hook even if hooks are disabled" } },
-          { "once", { false, "run the hook only once" } } },
+        { { "group", { ArgCompleter{}, "set hook group, see remove-hooks" } },
+          { "always", { {}, "run hook even if hooks are disabled" } },
+          { "once", { {}, "run the hook only once" } } },
         ParameterDesc::Flags::None, 4, 4
     },
     CommandFlags::None,
     CommandHelper{},
-    make_completer(complete_scope, complete_hooks, complete_nothing,
-                   [](const Context& context, CompletionFlags flags,
-                      const String& prefix, ByteCount cursor_pos)
-                   { return CommandManager::instance().complete(
-                         context, flags, prefix, cursor_pos); }),
+    make_completer(menu(complete_scope), menu(complete_hooks), complete_nothing, CommandManager::Completer{}),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
         auto descs = enum_desc(Meta::Type<Hook>{});
@@ -1105,7 +1237,7 @@ const CommandDesc add_hook_cmd = {
         const auto flags = (parser.get_switch("always") ? HookFlags::Always : HookFlags::None) |
                            (parser.get_switch("once")   ? HookFlags::Once   : HookFlags::None);
         get_scope(parser[0], context).hooks().add_hook(it->value, group.str(), flags,
-                                                       std::move(regex), command);
+                                                       std::move(regex), command, context);
     }
 };
 
@@ -1116,18 +1248,18 @@ const CommandDesc remove_hook_cmd = {
     double_params,
     CommandFlags::None,
     CommandHelper{},
-    [](const Context& context, CompletionFlags flags,
+    [](const Context& context,
        CommandParameters params, size_t token_to_complete,
        ByteCount pos_in_token) -> Completions
     {
         if (token_to_complete == 0)
-            return { 0_byte, params[0].length(),
-                     complete(params[0], pos_in_token, scopes) };
+            return menu(complete_scope)(context, params[0], pos_in_token);
         else if (token_to_complete == 1)
         {
             if (auto scope = get_scope_ifp(params[0], context))
                 return { 0_byte, params[0].length(),
-                         scope->hooks().complete_hook_group(params[1], pos_in_token) };
+                         scope->hooks().complete_hook_group(params[1], pos_in_token),
+                         Completions::Flags::Menu };
         }
         return {};
     },
@@ -1159,6 +1291,93 @@ Vector<String> params_to_shell(const ParametersParser& parser)
     return vars;
 }
 
+Completions complete_completer_type(const Context&, StringView prefix, ByteCount cursor_pos)
+{
+   static constexpr StringView completers[] = {"file", "client", "buffer", "shell-script", "shell-script-candidates", "command", "shell"};
+   return { 0_byte, cursor_pos, complete(prefix, cursor_pos, completers) };
+}
+
+
+CommandCompleter make_command_completer(StringView type, StringView param, Completions::Flags completions_flags)
+{
+    if (type == "file")
+    {
+        return [=](const Context& context, CommandParameters params,
+                   size_t token_to_complete, ByteCount pos_in_token) {
+             const String& prefix = params[token_to_complete];
+             const auto& ignored_files = context.options()["ignored_files"].get<Regex>();
+             return Completions{0_byte, pos_in_token,
+                                complete_filename(prefix, ignored_files,
+                                                  pos_in_token, FilenameFlags::Expand),
+                                completions_flags};
+        };
+    }
+    else if (type == "client")
+    {
+        return [=](const Context& context, CommandParameters params,
+                   size_t token_to_complete, ByteCount pos_in_token)
+        {
+             const String& prefix = params[token_to_complete];
+             auto& cm = ClientManager::instance();
+             return Completions{0_byte, pos_in_token,
+                                cm.complete_client_name(prefix, pos_in_token),
+                                completions_flags};
+        };
+    }
+    else if (type == "buffer")
+    {
+        return [=](const Context& context, CommandParameters params,
+                   size_t token_to_complete, ByteCount pos_in_token)
+        {
+             return add_flags(complete_buffer_name<false>, completions_flags)(
+                 context, params[token_to_complete], pos_in_token);
+        };
+    }
+    else if (type == "shell-script")
+    {
+        if (param.empty())
+            throw runtime_error("shell-script requires a shell script parameter");
+
+        return ShellScriptCompleter{param.str(), completions_flags};
+    }
+    else if (type == "shell-script-candidates")
+    {
+        if (param.empty())
+            throw runtime_error("shell-script-candidates requires a shell script parameter");
+
+        return ShellCandidatesCompleter{param.str(), completions_flags};
+    }
+    else if (type == "command")
+        return CommandManager::NestedCompleter{};
+    else if (type == "shell")
+    {
+        return [=](const Context& context, CommandParameters params,
+                   size_t token_to_complete, ByteCount pos_in_token)
+        {
+            return add_flags(shell_complete, completions_flags)(
+                context, params[token_to_complete], pos_in_token);
+        };
+    }
+    else
+        throw runtime_error(format("invalid command completion type '{}'", type));
+}
+
+static CommandCompleter parse_completion_switch(const ParametersParser& parser, Completions::Flags completions_flags) {
+    for (StringView completion_switch : {"file-completion", "client-completion", "buffer-completion",
+                                         "shell-script-completion", "shell-script-candidates",
+                                         "command-completion", "shell-completion"})
+    {
+        if (auto param = parser.get_switch(completion_switch))
+        {
+            constexpr StringView suffix = "-completion";
+            if (completion_switch.ends_with(suffix))
+                completion_switch = completion_switch.substr(0, completion_switch.length() - suffix.length());
+            return make_command_completer(completion_switch, *param, completions_flags);
+        }
+    }
+    return {};
+}
+
 void define_command(const ParametersParser& parser, Context& context, const ShellContext&)
 {
     const String& cmd_name = parser[0];
@@ -1174,7 +1393,8 @@ void define_command(const ParametersParser& parser, Context& context, const Shel
     if (parser.get_switch("hidden"))
         flags = CommandFlags::Hidden;
 
-    const Completions::Flags completions_flags = parser.get_switch("menu") ?
+    const bool menu = (bool)parser.get_switch("menu");
+    const Completions::Flags completions_flags = menu ?
         Completions::Flags::Menu : Completions::Flags::None;
 
     const String& commands = parser[1];
@@ -1198,6 +1418,7 @@ void define_command(const ParametersParser& parser, Context& context, const Shel
 
         desc = ParameterDesc{ {}, ParameterDesc::Flags::SwitchesAsPositional, min, max };
         cmd = [=](const ParametersParser& parser, Context& context, const ShellContext& sc) {
+            LocalScope local_scope{context};
             CommandManager::instance().execute(commands, context,
                                                { params_to_shell(parser), sc.env_vars });
         };
@@ -1206,80 +1427,17 @@ void define_command(const ParametersParser& parser, Context& context, const Shel
     {
         desc = ParameterDesc{ {}, ParameterDesc::Flags::SwitchesAsPositional, 0, 0 };
         cmd = [=](const ParametersParser& parser, Context& context, const ShellContext& sc) {
+            LocalScope local_scope{context};
             CommandManager::instance().execute(commands, context, { {}, sc.env_vars });
         };
     }
 
-    CommandCompleter completer;
-    if (parser.get_switch("file-completion"))
-    {
-        completer = [=](const Context& context, CompletionFlags flags,
-                       CommandParameters params,
-                       size_t token_to_complete, ByteCount pos_in_token)
-        {
-             const String& prefix = params[token_to_complete];
-             const auto& ignored_files = context.options()["ignored_files"].get<Regex>();
-             return Completions{0_byte, pos_in_token,
-                                complete_filename(prefix, ignored_files,
-                                                  pos_in_token, FilenameFlags::Expand),
-                                completions_flags};
-        };
-    }
-    else if (parser.get_switch("client-completion"))
-    {
-        completer = [=](const Context& context, CompletionFlags flags,
-                       CommandParameters params,
-                       size_t token_to_complete, ByteCount pos_in_token)
-        {
-             const String& prefix = params[token_to_complete];
-             auto& cm = ClientManager::instance();
-             return Completions{0_byte, pos_in_token,
-                                cm.complete_client_name(prefix, pos_in_token),
-                                completions_flags};
-        };
-    }
-    else if (parser.get_switch("buffer-completion"))
-    {
-        completer = [=](const Context& context, CompletionFlags flags,
-                       CommandParameters params,
-                       size_t token_to_complete, ByteCount pos_in_token)
-        {
-             return add_flags(complete_buffer_name<false>, completions_flags)(
-                 context, flags, params[token_to_complete], pos_in_token);
-        };
-    }
-    else if (auto shell_script = parser.get_switch("shell-script-completion"))
-    {
-        completer = ShellScriptCompleter{shell_script->str(), completions_flags};
-    }
-    else if (auto shell_script = parser.get_switch("shell-script-candidates"))
-    {
-        completer = ShellCandidatesCompleter{shell_script->str(), completions_flags};
-    }
-    else if (parser.get_switch("command-completion"))
-    {
-        completer = [](const Context& context, CompletionFlags flags,
-                       CommandParameters params,
-                       size_t token_to_complete, ByteCount pos_in_token)
-        {
-            return CommandManager::instance().complete(
-                context, flags, params, token_to_complete, pos_in_token);
-        };
-    }
-    else if (parser.get_switch("shell-completion"))
-    {
-        completer = [=](const Context& context, CompletionFlags flags,
-                        CommandParameters params,
-                        size_t token_to_complete, ByteCount pos_in_token)
-        {
-            return add_flags(shell_complete, completions_flags)(
-                context, flags, params[token_to_complete], pos_in_token);
-        };
-    }
-
+    CommandCompleter completer = parse_completion_switch(parser, completions_flags);
+    if (menu and not completer)
+        throw runtime_error("menu switch requires a completion switch");
     auto docstring = trim_indent(parser.get_switch("docstring").value_or(StringView{}));
 
-    cm.register_command(cmd_name, cmd, docstring, desc, flags, CommandHelper{}, completer);
+    cm.register_command(cmd_name, cmd, docstring, desc, flags, CommandHelper{}, std::move(completer));
 }
 
 const CommandDesc define_command_cmd = {
@@ -1287,19 +1445,19 @@ const CommandDesc define_command_cmd = {
     "def",
     "define-command [<switches>] <name> <cmds>: define a command <name> executing <cmds>",
     ParameterDesc{
-        { { "params",                   { true,  "take parameters, accessible to each shell escape as $0..$N\n"
+        { { "params",                   { ArgCompleter{},  "take parameters, accessible to each shell escape as $0..$N\n"
                                                  "parameter should take the form <count> or <min>..<max> (both omittable)" } },
-          { "override",                 { false, "allow overriding an existing command" } },
-          { "hidden",                   { false, "do not display the command in completion candidates" } },
-          { "docstring",                { true,  "define the documentation string for command" } },
-          { "menu",                     { false, "treat completions as the only valid inputs" } },
-          { "file-completion",          { false, "complete parameters using filename completion" } },
-          { "client-completion",        { false, "complete parameters using client name completion" } },
-          { "buffer-completion",        { false, "complete parameters using buffer name completion" } },
-          { "command-completion",       { false, "complete parameters using kakoune command completion" } },
-          { "shell-completion",         { false, "complete parameters using shell command completion" } },
-          { "shell-script-completion",  { true,  "complete parameters using the given shell-script" } },
-          { "shell-script-candidates",  { true,  "get the parameter candidates using the given shell-script" } } },
+          { "override",                 { {}, "allow overriding an existing command" } },
+          { "hidden",                   { {}, "do not display the command in completion candidates" } },
+          { "docstring",                { ArgCompleter{},  "define the documentation string for command" } },
+          { "menu",                     { {}, "treat completions as the only valid inputs" } },
+          { "file-completion",          { {}, "complete parameters using filename completion" } },
+          { "client-completion",        { {}, "complete parameters using client name completion" } },
+          { "buffer-completion",        { {}, "complete parameters using buffer name completion" } },
+          { "command-completion",       { {}, "complete parameters using kakoune command completion" } },
+          { "shell-completion",         { {}, "complete parameters using shell command completion" } },
+          { "shell-script-completion",  { ArgCompleter{},  "complete parameters using the given shell-script" } },
+          { "shell-script-candidates",  { ArgCompleter{},  "get the parameter candidates using the given shell-script" } } },
         ParameterDesc::Flags::None,
         2, 2
     },
@@ -1309,6 +1467,13 @@ const CommandDesc define_command_cmd = {
     define_command
 };
 
+static Completions complete_alias_name(const Context& context, StringView prefix, ByteCount cursor_pos)
+{
+   return { 0_byte, cursor_pos, complete(prefix, cursor_pos,
+                                           context.aliases().flatten_aliases()
+                                         | transform(&HashItem<String, String>::key))};
+}
+
 const CommandDesc alias_cmd = {
     "alias",
     nullptr,
@@ -1316,7 +1481,7 @@ const CommandDesc alias_cmd = {
     ParameterDesc{{}, ParameterDesc::Flags::None, 3, 3},
     CommandFlags::None,
     CommandHelper{},
-    make_completer(complete_scope, complete_alias_name, complete_command_name),
+    make_completer(menu(complete_scope), complete_alias_name, complete_command_name),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
         if (not CommandManager::instance().command_defined(parser[2]))
@@ -1327,14 +1492,6 @@ const CommandDesc alias_cmd = {
     }
 };
 
-static Completions complete_alias(const Context& context, CompletionFlags flags,
-                                 const String& prefix, ByteCount cursor_pos)
-{
-    return {0_byte, cursor_pos,
-            complete(prefix, cursor_pos, context.aliases().flatten_aliases() |
-                     transform([](auto& entry) -> const String& { return entry.key; }))};
-}
-
 const CommandDesc unalias_cmd = {
     "unalias",
     nullptr,
@@ -1343,7 +1500,7 @@ const CommandDesc unalias_cmd = {
     ParameterDesc{{}, ParameterDesc::Flags::None, 2, 3},
     CommandFlags::None,
     CommandHelper{},
-    make_completer(complete_scope, complete_alias, complete_command_name),
+    make_completer(menu(complete_scope), complete_alias_name, complete_command_name),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
         AliasRegistry& aliases = get_scope(parser[0], context).aliases();
@@ -1354,21 +1511,42 @@ const CommandDesc unalias_cmd = {
     }
 };
 
+const CommandDesc complete_command_cmd = {
+    "complete-command",
+    "compl",
+    "complete-command [<switches>] <name> <type> [<param>]\n"
+    "define command completion",
+    ParameterDesc{
+        { { "menu",                     { {}, "treat completions as the only valid inputs" } }, },
+        ParameterDesc::Flags::None, 2, 3},
+    CommandFlags::None,
+    CommandHelper{},
+    make_completer(complete_command_name, complete_completer_type),
+    [](const ParametersParser& parser, Context& context, const ShellContext&)
+    {
+        const Completions::Flags flags = parser.get_switch("menu") ? Completions::Flags::Menu : Completions::Flags::None;
+        CommandCompleter completer = make_command_completer(parser[1], parser.positional_count() >= 3 ? parser[2] : StringView{}, flags);
+        CommandManager::instance().set_command_completer(parser[0], std::move(completer));
+    }
+};
+
 const CommandDesc echo_cmd = {
     "echo",
     nullptr,
     "echo <params>...: display given parameters in the status line",
     ParameterDesc{
-        { { "markup", { false, "parse markup" } },
-          { "quoting", { true, "quote each argument separately using the given style (raw|kakoune|shell)" } },
-          { "to-file", { true, "echo contents to given filename" } },
-          { "debug", { false, "write to debug buffer instead of status line" } } },
+        { { "markup", { {}, "parse markup" } },
+          { "quoting", { {arg_completer(Array{"raw", "kakoune", "shell"})}, "quote each argument separately using the given style (raw|kakoune|shell)" } },
+          { "end-of-line", { {}, "add trailing end-of-line" } },
+          { "to-file", { {filename_arg_completer<false>}, "echo contents to given filename" } },
+          { "to-shell-script", { ArgCompleter{}, "pipe contents to given shell script" } },
+          { "debug", { {}, "write to debug buffer instead of status line" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart
     },
     CommandFlags::None,
     CommandHelper{},
     CommandCompleter{},
-    [](const ParametersParser& parser, Context& context, const ShellContext&)
+    [](const ParametersParser& parser, Context& context, const ShellContext& shell_context)
     {
         String message;
         if (auto quoting = parser.get_switch("quoting"))
@@ -1377,10 +1555,20 @@ const CommandDesc echo_cmd = {
         else
             message = join(parser, ' ', false);
 
-        if (auto filename = parser.get_switch("to-file"))
-            return write_to_file(*filename, message);
+        if (parser.get_switch("end-of-line"))
+            message.push_back('\n');
 
-        if (parser.get_switch("debug"))
+        if (auto filename = parser.get_switch("to-file"))
+        {
+            BusyIndicator busy_indicator{context, [&](std::chrono::seconds elapsed) {
+                return DisplayLine{format("waiting while writing to '{}' ({}s)", *filename, elapsed.count()),
+                                   context.faces()["Information"]};
+            }};
+            write_to_file(*filename, message);
+        }
+        else if (auto command = parser.get_switch("to-shell-script"))
+            ShellManager::instance().eval(*command, context, message, ShellManager::Flags::None, shell_context);
+        else if (parser.get_switch("debug"))
             write_to_debug_buffer(message);
         else if (parser.get_switch("markup"))
             context.print_status(parse_display_line(message, context.faces()));
@@ -1391,14 +1579,15 @@ const CommandDesc echo_cmd = {
 
 KeymapMode parse_keymap_mode(StringView str, const KeymapManager::UserModeList& user_modes)
 {
-    if (prefix_match("normal", str)) return KeymapMode::Normal;
-    if (prefix_match("insert", str)) return KeymapMode::Insert;
-    if (prefix_match("menu", str))   return KeymapMode::Menu;
-    if (prefix_match("prompt", str)) return KeymapMode::Prompt;
-    if (prefix_match("goto", str))   return KeymapMode::Goto;
-    if (prefix_match("view", str))   return KeymapMode::View;
-    if (prefix_match("user", str))   return KeymapMode::User;
-    if (prefix_match("object", str)) return KeymapMode::Object;
+    if (prefix_match("normal", str))  return KeymapMode::Normal;
+    if (prefix_match("insert", str))  return KeymapMode::Insert;
+    if (prefix_match("menu", str))    return KeymapMode::Menu;
+    if (prefix_match("prompt", str))  return KeymapMode::Prompt;
+    if (prefix_match("goto", str))    return KeymapMode::Goto;
+    if (prefix_match("view", str))    return KeymapMode::View;
+    if (prefix_match("user", str))    return KeymapMode::User;
+    if (prefix_match("object", str))  return KeymapMode::Object;
+    if (prefix_match("combine", str)) return KeymapMode::Combine;
 
     auto it = find(user_modes, str);
     if (it == user_modes.end())
@@ -1408,7 +1597,7 @@ KeymapMode parse_keymap_mode(StringView str, const KeymapManager::UserModeList& 
     return (KeymapMode)(std::distance(user_modes.begin(), it) + offset);
 }
 
-static constexpr auto modes = { "normal", "insert", "menu", "prompt", "goto", "view", "user", "object" };
+static constexpr auto modes = make_array<StringView>({ "normal", "insert", "menu", "prompt", "goto", "view", "user", "object", "combine" });
 
 const CommandDesc debug_cmd = {
     "debug",
@@ -1418,11 +1607,10 @@ const CommandDesc debug_cmd = {
     CommandFlags::None,
     CommandHelper{},
     make_completer(
-        [](const Context& context, CompletionFlags flags,
-           const String& prefix, ByteCount cursor_pos) -> Completions {
+        [](const Context& context, StringView prefix, ByteCount cursor_pos) -> Completions {
                auto c = {"info", "buffers", "options", "memory", "shared-strings",
                          "profile-hash-maps", "faces", "mappings", "regex", "registers"};
-               return { 0_byte, cursor_pos, complete(prefix, cursor_pos, c) };
+               return { 0_byte, cursor_pos, complete(prefix, cursor_pos, c), Completions::Flags::Menu };
     }),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
@@ -1447,37 +1635,38 @@ const CommandDesc debug_cmd = {
         {
             write_to_debug_buffer("Options:");
             for (auto& option : context.options().flatten_options())
-                write_to_debug_buffer(format(" * {}: {}", option->name(),
+                write_to_debug_buffer(format(" * {} \"{}\"{}: {}", option->name(), option->docstring(),
+                                             option->flags() & OptionFlags::Hidden ? " (hidden)" : "",
                                              option->get_as_string(Quoting::Kakoune)));
         }
         else if (parser[0] == "memory")
         {
-            auto total = 0;
+            size_t total = 0;
             write_to_debug_buffer("Memory usage:");
-            const ColumnCount column_size = 13;
-            write_to_debug_buffer(format("{} │{} │{} │{} ",
-                                         left_pad("domain", column_size),
-                                         left_pad("bytes", column_size),
-                                         left_pad("active allocs", column_size),
-                                         left_pad("total allocs", column_size)));
+            const ColumnCount column_size = 17;
+            write_to_debug_buffer(format("{:17} │{:17} │{:17} │{:17} ",
+                                         "domain",
+                                         "bytes",
+                                         "active allocs",
+                                         "total allocs"));
             write_to_debug_buffer(format("{0}┼{0}┼{0}┼{0}", String(Codepoint{0x2500}, column_size + 1)));
 
             for (int domain = 0; domain < (int)MemoryDomain::Count; ++domain)
             {
                 auto& stats = memory_stats[domain];
                 total += stats.allocated_bytes;
-                write_to_debug_buffer(format("{} │{} │{} │{} ",
-                                             left_pad(domain_name((MemoryDomain)domain), column_size),
-                                             left_pad(to_string(stats.allocated_bytes), column_size),
-                                             left_pad(to_string(stats.allocation_count), column_size),
-                                             left_pad(to_string(stats.total_allocation_count), column_size)));
+                write_to_debug_buffer(format("{:17} │{:17} │{:17} │{:17} ",
+                                             domain_name((MemoryDomain)domain),
+                                             grouped(stats.allocated_bytes),
+                                             grouped(stats.allocation_count),
+                                             grouped(stats.total_allocation_count)));
             }
             write_to_debug_buffer({});
-            write_to_debug_buffer(format("  Total: {}", total));
+            write_to_debug_buffer(format("  Total: {}", grouped(total)));
             #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
-            write_to_debug_buffer(format("  Malloced: {}", mallinfo2().uordblks));
+            write_to_debug_buffer(format("  Malloced: {}", grouped(mallinfo2().uordblks)));
             #elif defined(__GLIBC__) || defined(__CYGWIN__)
-            write_to_debug_buffer(format("  Malloced: {}", mallinfo().uordblks));
+            write_to_debug_buffer(format("  Malloced: {}", grouped(mallinfo().uordblks)));
             #endif
         }
         else if (parser[0] == "shared-strings")
@@ -1499,13 +1688,19 @@ const CommandDesc debug_cmd = {
             auto& keymaps = context.keymaps();
             auto user_modes = keymaps.user_modes();
             write_to_debug_buffer("Mappings:");
-            for (auto& mode : concatenated(modes, user_modes) | gather<Vector<String>>())
+            for (auto mode : concatenated(modes, user_modes))
             {
                 KeymapMode m = parse_keymap_mode(mode, user_modes);
-                for (auto& key : keymaps.get_mapped_keys(m))
-                    write_to_debug_buffer(format(" * {} {}: {}",
-                                          mode, key_to_str(key),
-                                          keymaps.get_mapping(key, m).docstring));
+                for (auto& key : keymaps.get_mapped_keys(m)) {
+                    auto* mapping = keymaps.get_mapping(key, m);
+                    const KeyList& kl = mapping->keys;
+                    String keys;
+                    for (const auto& k : kl)
+                        keys += to_string(k);
+                    write_to_debug_buffer(
+                        format(" * {} {}: '{}' {} {}", mode, key, keys,
+                               mapping->atomic ? "(atomic)" : "", mapping->docstring));
+                }
             }
         }
         else if (parser[0] == "regex")
@@ -1546,9 +1741,9 @@ const CommandDesc source_cmd = {
     filename_completer<true>,
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
-        const DebugFlags debug_flags = context.options()["debug"].get<DebugFlags>();
-        const bool profile = debug_flags & DebugFlags::Profile;
-        auto start_time = profile ? Clock::now() : Clock::time_point{};
+        ProfileScope profile{context.options()["debug"].get<DebugFlags>(), [&](std::chrono::microseconds duration) {
+            write_to_debug_buffer(format("sourcing '{}' took {} us", parser[0], (size_t)duration.count()));
+        }};
 
         String path = real_path(parse_filename(parser[0]));
         MappedFile file_content{path};
@@ -1563,21 +1758,16 @@ const CommandDesc source_cmd = {
             write_to_debug_buffer(format("{}:{}", parser[0], err.what()));
             throw;
         }
-
-        using namespace std::chrono;
-        if (profile)
-            write_to_debug_buffer(format("sourcing '{}' took {} us", parser[0],
-                                         (size_t)duration_cast<microseconds>(Clock::now() - start_time).count()));
     }
 };
 
 static String option_doc_helper(const Context& context, CommandParameters params)
 {
-    const bool add = params.size() > 1 and params[0] == "-add";
-    if (params.size() < 2 + (add ? 1 : 0))
+    const bool is_switch = params.size() > 1 and (params[0] == "-add" or params[0] == "-remove");
+    if (params.size() < 2 + (is_switch ? 1 : 0))
         return "";
 
-    auto desc = GlobalScope::instance().option_registry().option_desc(params[1 + (add ? 1 : 0)]);
+    auto desc = GlobalScope::instance().option_registry().option_desc(params[1 + (is_switch ? 1 : 0)]);
     if (not desc or desc->docstring().empty())
         return "";
 
@@ -1598,33 +1788,27 @@ const CommandDesc set_option_cmd = {
     "<scope> can be global, buffer, window, or current which refers to the narrowest "
     "scope the option is set in",
     ParameterDesc{
-        { { "add",    { false, "add to option rather than replacing it" } },
-          { "remove", { false, "remove from option rather than replacing it" } } },
+        { { "add",    { {}, "add to option rather than replacing it" } },
+          { "remove", { {}, "remove from option rather than replacing it" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 2, (size_t)-1
     },
     CommandFlags::None,
     option_doc_helper,
-    [](const Context& context, CompletionFlags,
-       CommandParameters params, size_t token_to_complete,
-       ByteCount pos_in_token) -> Completions
+    [](const Context& context, CommandParameters params,
+       size_t token_to_complete, ByteCount pos_in_token) -> Completions
     {
-        const bool add = params.size() > 1 and params[0] == "-add";
-        const int start = add ? 1 : 0;
-
-        static constexpr auto scopes = { "global", "buffer", "window", "current" };
-
-        if (token_to_complete == start)
-            return { 0_byte, params[start].length(),
-                     complete(params[start], pos_in_token, scopes) };
-        else if (token_to_complete == start + 1)
-            return { 0_byte, params[start + 1].length(),
-                     GlobalScope::instance().option_registry().complete_option_name(params[start + 1], pos_in_token) };
-        else if (not add and token_to_complete == start + 2  and params[start + 2].empty() and
-                 GlobalScope::instance().option_registry().option_exists(params[start + 1]))
+        if (token_to_complete == 0)
+            return menu(complete_scope_including_current)(context, params[0], pos_in_token);
+        else if (token_to_complete == 1)
+            return { 0_byte, params[1].length(),
+                     GlobalScope::instance().option_registry().complete_option_name(params[1], pos_in_token),
+                     Completions::Flags::Menu };
+        else if (token_to_complete == 2 and params[2].empty() and
+                 GlobalScope::instance().option_registry().option_exists(params[1]))
         {
-            OptionManager& options = get_scope(params[start], context).options();
-            return {0_byte, params[start + 2].length(),
-                    {options[params[start + 1]].get_as_string(Quoting::Kakoune)},
+            OptionManager& options = get_scope(params[0], context).options();
+            return {0_byte, params[2].length(),
+                    {options[params[1]].get_as_string(Quoting::Kakoune)},
                     Completions::Flags::Quoted};
         }
         return Completions{};
@@ -1646,18 +1830,15 @@ const CommandDesc set_option_cmd = {
     }
 };
 
-Completions complete_option(const Context& context, CompletionFlags,
-                            CommandParameters params, size_t token_to_complete,
-                            ByteCount pos_in_token)
+Completions complete_option(const Context& context, CommandParameters params,
+                            size_t token_to_complete, ByteCount pos_in_token)
 {
     if (token_to_complete == 0)
-    {
-        static constexpr auto scopes = { "buffer", "window", "current" };
-        return { 0_byte, params[0].length(), complete(params[0], pos_in_token, scopes) };
-    }
+        return menu(complete_scope_no_global)(context, params[0], pos_in_token);
     else if (token_to_complete == 1)
         return { 0_byte, params[1].length(),
-                 GlobalScope::instance().option_registry().complete_option_name(params[1], pos_in_token) };
+                 GlobalScope::instance().option_registry().complete_option_name(params[1], pos_in_token),
+                 Completions::Flags::Menu };
     return Completions{};
 }
 
@@ -1715,17 +1896,17 @@ const CommandDesc declare_option_cmd = {
     "    range-specs: list of range specs\n"
     "    str-to-str-map: map from strings to strings\n",
     ParameterDesc{
-        { { "hidden",    { false, "do not display option name when completing" } },
-          { "docstring", { true,  "specify option description" } } },
+        { { "hidden",    { {}, "do not display option name when completing" } },
+          { "docstring", { ArgCompleter{},  "specify option description" } } },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 2, (size_t)-1
     },
     CommandFlags::None,
     CommandHelper{},
     make_completer(
-        [](const Context& context, CompletionFlags flags,
-           const String& prefix, ByteCount cursor_pos) -> Completions {
+        [](const Context& context,
+           StringView prefix, ByteCount cursor_pos) -> Completions {
                auto c = {"int", "bool", "str", "regex", "int-list", "str-list", "completions", "line-specs", "range-specs", "str-to-str-map"};
-               return { 0_byte, cursor_pos, complete(prefix, cursor_pos, c) };
+               return { 0_byte, cursor_pos, complete(prefix, cursor_pos, c), Completions::Flags::Menu };
     }),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
@@ -1768,18 +1949,17 @@ const CommandDesc declare_option_cmd = {
 };
 
 template<bool unmap>
-static Completions map_key_completer(const Context& context, CompletionFlags flags,
-                                     CommandParameters params, size_t token_to_complete,
-                                     ByteCount pos_in_token)
+static Completions map_key_completer(const Context& context, CommandParameters params,
+                                     size_t token_to_complete, ByteCount pos_in_token)
 {
     if (token_to_complete == 0)
-        return { 0_byte, params[0].length(),
-                 complete(params[0], pos_in_token, scopes) };
+        return menu(complete_scope)(context, params[0], pos_in_token);
     if (token_to_complete == 1)
     {
         auto& user_modes = get_scope(params[0], context).keymaps().user_modes();
         return { 0_byte, params[1].length(),
-                 complete(params[1], pos_in_token, concatenated(modes, user_modes) | gather<Vector<String>>()) };
+                 complete(params[1], pos_in_token, concatenated(modes, user_modes)),
+                 Completions::Flags::Menu };
     }
     if (unmap and token_to_complete == 2)
     {
@@ -1789,8 +1969,9 @@ static Completions map_key_completer(const Context& context, CompletionFlags fla
 
         return { 0_byte, params[2].length(),
                  complete(params[2], pos_in_token,
-                          keys | transform([](Key k) { return key_to_str(k); })
-                               | gather<Vector<String>>()) };
+                          keys | transform([](Key k) { return to_string(k); })
+                               | gather<Vector<String>>()),
+                 Completions::Flags::Menu };
     }
     return {};
 }
@@ -1800,7 +1981,8 @@ const CommandDesc map_key_cmd = {
     nullptr,
     "map [<switches>] <scope> <mode> <key> <keys>: map <key> to <keys> in given <mode> in <scope>",
     ParameterDesc{
-        { { "docstring", { true,  "specify mapping description" } } },
+        { { "atomic", { {}, "repeat whole mapping if count given" } },
+          { "docstring", { ArgCompleter{}, "specify mapping description" } } },
         ParameterDesc::Flags::None, 4, 4
     },
     CommandFlags::None,
@@ -1817,7 +1999,8 @@ const CommandDesc map_key_cmd = {
 
         KeyList mapping = parse_keys(parser[3]);
         keymaps.map_key(key[0], keymap_mode, std::move(mapping),
-                        trim_indent(parser.get_switch("docstring").value_or("")));
+                        trim_indent(parser.get_switch("docstring").value_or("")),
+                        (bool) parser.get_switch("atomic"));
     }
 };
 
@@ -1846,10 +2029,9 @@ const CommandDesc unmap_key_cmd = {
         if (key.size() != 1)
             throw runtime_error("only a single key can be unmapped");
 
-        if (keymaps.is_mapped(key[0], keymap_mode) and
-            (parser.positional_count() < 4 or
-             (keymaps.get_mapping(key[0], keymap_mode).keys ==
-              parse_keys(parser[3]))))
+        if (auto* mapping = keymaps.get_mapping(key[0], keymap_mode);
+            mapping and (parser.positional_count() < 4 or
+                         mapping->keys == parse_keys(parser[3])))
             keymaps.unmap_key(key[0], keymap_mode);
     }
 };
@@ -1858,12 +2040,11 @@ template<size_t... P>
 ParameterDesc make_context_wrap_params_impl(Array<HashItem<String, SwitchDesc>, sizeof...(P)>&& additional_params,
                                             std::index_sequence<P...>)
 {
-    return { { { "client",     { true,  "run in given client context" } },
-               { "try-client", { true,  "run in given client context if it exists, or else in the current one" } },
-               { "buffer",     { true,  "run in a disposable context for each given buffer in the comma separated list argument" } },
-               { "draft",      { false, "run in a disposable context" } },
-               { "itersel",    { false, "run once for each selection with that selection as the only one" } },
-               { "save-regs",  { true, "restore all given registers after execution" } },
+    return { { { "client",     { {client_arg_completer},  "run in the client context for each client in the given comma separated list" } },
+               { "try-client", { {client_arg_completer},  "run in given client context if it exists, or else in the current one" } },
+               { "buffer",     { {complete_buffer_name<false>},  "run in a disposable context for each given buffer in the comma separated list argument" } },
+               { "draft",      { {}, "run in a disposable context" } },
+               { "itersel",    { {}, "run once for each selection with that selection as the only one" } },
                std::move(additional_params[P])...},
         ParameterDesc::Flags::SwitchesOnlyAtStart, 1
     };
@@ -1886,7 +2067,7 @@ void context_wrap(const ParametersParser& parser, Context& context, StringView d
     const auto& register_manager = RegisterManager::instance();
     auto make_register_restorer = [&](char c) {
         auto& reg = register_manager[c];
-        return on_scope_end([&, c, save=reg.save(context), d=ScopedSetBool{reg.modified_hook_disabled()}] {
+        return OnScopeEnd([&, c, save=reg.save(context), d=ScopedSetBool{reg.modified_hook_disabled()}] {
             try
             {
                 reg.restore(context, save);
@@ -1904,131 +2085,143 @@ void context_wrap(const ParametersParser& parser, Context& context, StringView d
     if (auto bufnames = parser.get_switch("buffer"))
     {
         auto context_wrap_for_buffer = [&](Buffer& buffer) {
-            InputHandler input_handler{{ buffer, Selection{} },
-                                       Context::Flags::Draft};
-            Context& c = input_handler.context();
-
-            ScopedSetBool disable_history(c.history_disabled());
-
-            func(parser, c);
+            InputHandler input_handler{{buffer, Selection{}}, Context::Flags::Draft};
+            func(parser, input_handler.context());
         };
         if (*bufnames == "*")
         {
             for (auto&& buffer : BufferManager::instance()
-                               | transform(&std::unique_ptr<Buffer>::get)
+                               | transform(&UniquePtr<Buffer>::get)
                                | filter([](Buffer* buf) { return not (buf->flags() & Buffer::Flags::Debug); })
                                | gather<Vector<SafePtr<Buffer>>>()) // gather as we might be mutating the buffer list in the loop.
                 context_wrap_for_buffer(*buffer);
         }
         else
-            for (auto&& name : *bufnames | split<StringView>(','))
+            for (auto&& name : *bufnames
+                             | split<StringView>(',', '\\')
+                             | transform(unescape<',', '\\'>))
                 context_wrap_for_buffer(BufferManager::instance().get_buffer(name));
         return;
     }
 
+    auto context_wrap_for_context = [&parser, &func](Context& base_context) {
+        Optional<InputHandler> input_handler;
+
+        const bool draft = (bool)parser.get_switch("draft");
+        if (draft)
+        {
+            input_handler.emplace(base_context.selections(),
+                                  Context::Flags::Draft,
+                                  base_context.name());
+
+            // Preserve window so that window scope is available
+            if (base_context.has_window())
+                input_handler->context().set_window(base_context.window());
+
+            // We do not want this draft context to commit undo groups if the real one is
+            // going to commit the whole thing later
+            if (base_context.is_editing())
+                input_handler->context().disable_undo_handling();
+        }
+
+        Context& c = input_handler ? input_handler->context() : base_context;
+
+        ScopedEdition edition{c};
+        ScopedSelectionEdition selection_edition{c};
+
+        if (parser.get_switch("itersel"))
+        {
+            SelectionList sels{base_context.selections()};
+            Vector<Selection> new_sels;
+            size_t main = 0;
+            size_t timestamp = c.buffer().timestamp();
+            bool one_selection_succeeded = false;
+            for (auto& sel : sels)
+            {
+                c.selections_write_only() = SelectionList{sels.buffer(), sel, sels.timestamp()};
+                c.selections().update();
+
+                try
+                {
+                    func(parser, c);
+                    one_selection_succeeded = true;
+
+                    if (&sels.buffer() != &c.buffer())
+                        throw runtime_error("buffer has changed while iterating on selections");
+
+                    if (not draft)
+                    {
+                        update_selections(new_sels, main, c.buffer(), timestamp);
+                        timestamp = c.buffer().timestamp();
+                        if (&sel == &sels.main())
+                            main = new_sels.size() + c.selections().main_index();
+
+                        const auto middle = new_sels.insert(new_sels.end(), c.selections().begin(), c.selections().end());
+                        std::inplace_merge(new_sels.begin(), middle, new_sels.end(), compare_selections);
+                    }
+                }
+                catch (no_selections_remaining&) {}
+            }
+
+            if (not one_selection_succeeded)
+            {
+                c.selections_write_only() = std::move(sels);
+                throw no_selections_remaining{};
+            }
+
+            if (not draft)
+                c.selections_write_only().set(std::move(new_sels), main);
+        }
+        else
+        {
+            const bool collapse_jumps = not (c.flags() & Context::Flags::Draft) and c.has_buffer();
+            auto& jump_list = c.jump_list();
+            const size_t prev_index = jump_list.current_index();
+            auto jump = collapse_jumps ? c.selections() : Optional<SelectionList>{};
+
+            func(parser, c);
+
+            // If the jump list got mutated, collapse all jumps into a single one from original selections
+            if (auto index = jump_list.current_index();
+                collapse_jumps and index > prev_index and
+                contains(BufferManager::instance(), &jump->buffer()))
+                jump_list.push(std::move(*jump), prev_index);
+        }
+    };
+
     ClientManager& cm = ClientManager::instance();
-    Context* base_context = &context;
-    if (auto client_name = parser.get_switch("client"))
-        base_context = &cm.get_client(*client_name).context();
+    if (auto client_names = parser.get_switch("client"))
+    {
+        if (*client_names == "*")
+        {
+            for (auto&& client : ClientManager::instance()
+                               | transform(&UniquePtr<Client>::get)
+                               | gather<Vector<SafePtr<Client>>>()) // gather as we might be mutating the client list in the loop.
+                context_wrap_for_context(client->context());
+        }
+        else
+            for (auto&& name : *client_names
+                             | split<StringView>(',', '\\')
+                             | transform(unescape<',', '\\'>))
+                context_wrap_for_context(ClientManager::instance().get_client(name).context());
+    }
     else if (auto client_name = parser.get_switch("try-client"))
     {
-        if (Client* client = cm.get_client_ifp(*client_name))
-            base_context = &client->context();
-    }
-
-    Optional<InputHandler> input_handler;
-    Context* effective_context = base_context;
-
-    const bool draft = (bool)parser.get_switch("draft");
-    if (draft)
-    {
-        input_handler.emplace(base_context->selections(),
-                              Context::Flags::Draft,
-                              base_context->name());
-        effective_context = &input_handler->context();
-
-        // Preserve window so that window scope is available
-        if (base_context->has_window())
-            effective_context->set_window(base_context->window());
-
-        // We do not want this draft context to commit undo groups if the real one is
-        // going to commit the whole thing later
-        if (base_context->is_editing())
-            effective_context->disable_undo_handling();
-    }
-
-    Context& c = *effective_context;
-
-    ScopedSetBool disable_history(c.history_disabled());
-    ScopedEdition edition{c};
-
-    if (parser.get_switch("itersel"))
-    {
-        SelectionList sels{base_context->selections()};
-        Vector<Selection> new_sels;
-        size_t main = 0;
-        size_t timestamp = c.buffer().timestamp();
-        bool one_selection_succeeded = false;
-        for (auto& sel : sels)
-        {
-            c.selections_write_only() = SelectionList{sels.buffer(), sel, sels.timestamp()};
-            c.selections().update();
-
-            try
-            {
-                func(parser, c);
-                one_selection_succeeded = true;
-
-                if (&sels.buffer() != &c.buffer())
-                    throw runtime_error("buffer has changed while iterating on selections");
-
-                if (not draft)
-                {
-                    update_selections(new_sels, main, c.buffer(), timestamp);
-                    timestamp = c.buffer().timestamp();
-                    if (&sel == &sels.main())
-                        main = new_sels.size() + c.selections().main_index();
-
-                    const auto middle = new_sels.insert(new_sels.end(), c.selections().begin(), c.selections().end());
-                    std::inplace_merge(new_sels.begin(), middle, new_sels.end(), compare_selections);
-                }
-            }
-            catch (no_selections_remaining&) {}
-        }
-
-        if (not one_selection_succeeded)
-        {
-            c.selections_write_only() = std::move(sels);
-            throw no_selections_remaining{};
-        }
-
-        if (not draft)
-            c.selections_write_only().set(std::move(new_sels), main);
+        Client* client = cm.get_client_ifp(*client_name);
+        context_wrap_for_context(client ? client->context() : context);
     }
     else
-    {
-        const bool collapse_jumps = not (c.flags() & Context::Flags::Draft) and context.has_buffer();
-        auto& jump_list = c.jump_list();
-        const size_t prev_index = jump_list.current_index();
-        auto jump = collapse_jumps ? c.selections() : Optional<SelectionList>{};
-
-        func(parser, c);
-
-        // If the jump list got mutated, collapse all jumps into a single one from original selections
-        if (auto index = jump_list.current_index();
-            collapse_jumps and index > prev_index and
-            contains(BufferManager::instance(), &jump->buffer()))
-            jump_list.push(std::move(*jump), prev_index);
-    }
+        context_wrap_for_context(context);
 }
 
 const CommandDesc execute_keys_cmd = {
     "execute-keys",
     "exec",
     "execute-keys [<switches>] <keys>: execute given keys as if entered by user",
-    make_context_wrap_params<2>({{
-        {"with-maps",  {false, "use user defined key mapping when executing keys"}},
-        {"with-hooks", {false, "trigger hooks while executing keys"}}
+    make_context_wrap_params<3>({{
+        {"save-regs",  {ArgCompleter{}, "restore all given registers after execution (default: '/\"|^@:')"}},
+        {"with-maps",  {{}, "use user defined key mapping when executing keys"}},
+        {"with-hooks", {{}, "trigger hooks while executing keys"}}
     }}),
     CommandFlags::None,
     CommandHelper{},
@@ -2037,40 +2230,36 @@ const CommandDesc execute_keys_cmd = {
     {
         context_wrap(parser, context, "/\"|^@:", [](const ParametersParser& parser, Context& context) {
             ScopedSetBool disable_keymaps(context.keymaps_disabled(), not parser.get_switch("with-maps"));
-            ScopedSetBool disable_hoooks(context.hooks_disabled(), not parser.get_switch("with-hooks"));
+            ScopedSetBool disable_hooks(context.hooks_disabled(), not parser.get_switch("with-hooks"));
 
-            KeyList keys;
-            for (auto& param : parser)
-            {
-                KeyList param_keys = parse_keys(param);
-                keys.insert(keys.end(), param_keys.begin(), param_keys.end());
-            }
-
-            for (auto& key : keys)
+            for (auto& key : parser | transform(parse_keys) | flatten())
                 context.input_handler().handle_key(key);
         });
     }
 };
 
+
 const CommandDesc evaluate_commands_cmd = {
     "evaluate-commands",
     "eval",
     "evaluate-commands [<switches>] <commands>...: execute commands as if entered by user",
-    make_context_wrap_params<2>({{
-        {"no-hooks", { false, "disable hooks while executing commands" }},
-        {"verbatim", { false, "do not reparse argument" }}
+    make_context_wrap_params<3>({{
+        {"save-regs",  {ArgCompleter{}, "restore all given registers after execution (default: '')"}},
+        {"no-hooks", { {}, "disable hooks while executing commands" }},
+        {"verbatim", { {}, "do not reparse argument" }}
     }}),
     CommandFlags::None,
     CommandHelper{},
-    CommandCompleter{},
+    CommandManager::NestedCompleter{},
     [](const ParametersParser& parser, Context& context, const ShellContext& shell_context)
     {
         context_wrap(parser, context, {}, [&](const ParametersParser& parser, Context& context) {
             const bool no_hooks = context.hooks_disabled() or parser.get_switch("no-hooks");
-            ScopedSetBool disable_hoooks(context.hooks_disabled(), no_hooks);
+            ScopedSetBool disable_hooks(context.hooks_disabled(), no_hooks);
 
+            LocalScope local_scope{context};
             if (parser.get_switch("verbatim"))
-                CommandManager::instance().execute_single_command(parser | gather<Vector>(), context, shell_context);
+                CommandManager::instance().execute_single_command(parser | gather<Vector<String>>(), context, shell_context);
             else
                 CommandManager::instance().execute(join(parser, ' ', false), context, shell_context);
         });
@@ -2094,17 +2283,18 @@ const CommandDesc prompt_cmd = {
     "prompt [<switches>] <prompt> <command>: prompt the user to enter a text string "
     "and then executes <command>, entered text is available in the 'text' value",
     ParameterDesc{
-        { { "init", { true, "set initial prompt content" } },
-          { "password", { false, "Do not display entered text and clear reg after command" } },
-          { "file-completion", { false, "use file completion for prompt" } },
-          { "client-completion", { false, "use client completion for prompt" } },
-          { "buffer-completion", { false, "use buffer completion for prompt" } },
-          { "command-completion", { false, "use command completion for prompt" } },
-          { "shell-completion", { false, "use shell command completion for prompt" } },
-          { "shell-script-completion", { true, "use shell command completion for prompt" } },
-          { "shell-script-candidates", { true, "use shell command completion for prompt" } },
-          { "on-change", { true, "command to execute whenever the prompt changes" } },
-          { "on-abort", { true, "command to execute whenever the prompt is canceled" } } },
+        { { "init", { ArgCompleter{}, "set initial prompt content" } },
+          { "password", { {}, "Do not display entered text and clear reg after command" } },
+          { "menu", { {}, "treat completions as the only valid inputs" } },
+          { "file-completion", { {}, "use file completion for prompt" } },
+          { "client-completion", { {}, "use client completion for prompt" } },
+          { "buffer-completion", { {}, "use buffer completion for prompt" } },
+          { "command-completion", { {}, "use command completion for prompt" } },
+          { "shell-completion", { {}, "use shell command completion for prompt" } },
+          { "shell-script-completion", { ArgCompleter{}, "use shell command completion for prompt" } },
+          { "shell-script-candidates", { ArgCompleter{}, "use shell command completion for prompt" } },
+          { "on-change", { ArgCompleter{}, "command to execute whenever the prompt changes" } },
+          { "on-abort", { ArgCompleter{}, "command to execute whenever the prompt is canceled" } } },
         ParameterDesc::Flags::None, 2, 2
     },
     CommandFlags::None,
@@ -2115,35 +2305,9 @@ const CommandDesc prompt_cmd = {
         const String& command = parser[1];
         auto initstr = parser.get_switch("init").value_or(StringView{});
 
-        PromptCompleter completer;
-        if (parser.get_switch("file-completion"))
-            completer = [](const Context& context, CompletionFlags,
-                           StringView prefix, ByteCount cursor_pos) -> Completions {
-                auto& ignored_files = context.options()["ignored_files"].get<Regex>();
-                return { 0_byte, cursor_pos,
-                         complete_filename(prefix, ignored_files, cursor_pos,
-                                           FilenameFlags::Expand) };
-            };
-        else if (parser.get_switch("client-completion"))
-            completer = [](const Context& context, CompletionFlags,
-                           StringView prefix, ByteCount cursor_pos) -> Completions {
-                 return { 0_byte, cursor_pos,
-                          ClientManager::instance().complete_client_name(prefix, cursor_pos) };
-            };
-        else if (parser.get_switch("buffer-completion"))
-            completer = complete_buffer_name<false>;
-        else if (parser.get_switch("command-completion"))
-            completer = [](const Context& context, CompletionFlags flags,
-                           StringView prefix, ByteCount cursor_pos) -> Completions {
-                return CommandManager::instance().complete(
-                    context, flags, prefix, cursor_pos);
-            };
-        else if (parser.get_switch("shell-completion"))
-            completer = shell_complete;
-        else if (auto shell_script = parser.get_switch("shell-script-completion"))
-            completer = PromptCompleterAdapter{ShellScriptCompleter{shell_script->str()}};
-        else if (auto shell_script = parser.get_switch("shell-script-candidates"))
-            completer = PromptCompleterAdapter{ShellCandidatesCompleter{shell_script->str()}};
+        const Completions::Flags completions_flags = parser.get_switch("menu") ?
+            Completions::Flags::Menu : Completions::Flags::None;
+        PromptCompleterAdapter completer = parse_completion_switch(parser, completions_flags);
 
         const auto flags = parser.get_switch("password") ?
             PromptFlags::Password : PromptFlags::None;
@@ -2162,11 +2326,9 @@ const CommandDesc prompt_cmd = {
                     return;
 
                 sc.env_vars["text"_sv] = String{String::NoCopy{}, str};
-                auto remove_text = on_scope_end([&] {
+                auto remove_text = OnScopeEnd([&] {
                     sc.env_vars.erase("text"_sv);
                 });
-
-                ScopedSetBool disable_history{context.history_disabled()};
 
                 StringView cmd;
                 switch (event)
@@ -2188,72 +2350,13 @@ const CommandDesc prompt_cmd = {
     }
 };
 
-const CommandDesc menu_cmd = {
-    "menu",
-    nullptr,
-    "menu [<switches>] <name1> <commands1> <name2> <commands2>...: display a "
-    "menu and execute commands for the selected item",
-    ParameterDesc{
-        { { "auto-single", { false, "instantly validate if only one item is available" } },
-          { "select-cmds", { false, "each item specify an additional command to run when selected" } },
-          { "markup", { false, "parse menu entries as markup text" } } }
-    },
-    CommandFlags::None,
-    CommandHelper{},
-    CommandCompleter{},
-    [](const ParametersParser& parser, Context& context, const ShellContext& shell_context)
-    {
-        const bool with_select_cmds = (bool)parser.get_switch("select-cmds");
-        const bool markup = (bool)parser.get_switch("markup");
-        const size_t modulo = with_select_cmds ? 3 : 2;
-
-        const size_t count = parser.positional_count();
-        if (count == 0 or (count % modulo) != 0)
-            throw wrong_argument_count();
-
-        if (count == modulo and parser.get_switch("auto-single"))
-        {
-            ScopedSetBool disable_history{context.history_disabled()};
-
-            CommandManager::instance().execute(parser[1], context);
-            return;
-        }
-
-        Vector<DisplayLine> choices;
-        Vector<String> commands;
-        Vector<String> select_cmds;
-        for (int i = 0; i < count; i += modulo)
-        {
-            if (parser[i].empty())
-                throw runtime_error(format("entry #{} is empty", i+1));
-
-            choices.push_back(markup ? parse_display_line(parser[i], context.faces())
-                                     : DisplayLine{ parser[i], {} });
-            commands.push_back(parser[i+1]);
-            if (with_select_cmds)
-                select_cmds.push_back(parser[i+2]);
-        }
-
-        CapturedShellContext sc{shell_context};
-        context.input_handler().menu(std::move(choices),
-            [=](int choice, MenuEvent event, Context& context) {
-                ScopedSetBool disable_history{context.history_disabled()};
-
-                if (event == MenuEvent::Validate and choice >= 0 and choice < commands.size())
-                  CommandManager::instance().execute(commands[choice], context, sc);
-                if (event == MenuEvent::Select and choice >= 0 and choice < select_cmds.size())
-                  CommandManager::instance().execute(select_cmds[choice], context, sc);
-            });
-    }
-};
-
 const CommandDesc on_key_cmd = {
     "on-key",
     nullptr,
     "on-key [<switches>] <command>: wait for next user key and then execute <command>, "
     "with key available in the `key` value",
     ParameterDesc{
-        { { "mode-name", { true, "set mode name to use" } } },
+        { { "mode-name", { ArgCompleter{}, "set mode name to use" } } },
         ParameterDesc::Flags::None, 1, 1
     },
     CommandFlags::None,
@@ -2267,8 +2370,7 @@ const CommandDesc on_key_cmd = {
         context.input_handler().on_next_key(
             parser.get_switch("mode-name").value_or("on-key"),
             KeymapMode::None, [=](Key key, Context& context) mutable {
-            sc.env_vars["key"_sv] = key_to_str(key);
-            ScopedSetBool disable_history{context.history_disabled()};
+            sc.env_vars["key"_sv] = to_string(key);
 
             CommandManager::instance().execute(command, context, sc);
         });
@@ -2280,10 +2382,10 @@ const CommandDesc info_cmd = {
     nullptr,
     "info [<switches>] <text>: display an info box containing <text>",
     ParameterDesc{
-        { { "anchor", { true, "set info anchoring <line>.<column>" } },
-          { "style", { true, "set info style (above, below, menu, modal)" } },
-          { "markup", { false, "parse markup" } },
-          { "title", { true, "set info title" } } },
+        { { "anchor", { ArgCompleter{}, "set info anchoring <line>.<column>" } },
+          { "style", { {arg_completer(Array{"above", "below", "menu", "modal"})}, "set info style (above, below, menu, modal)" } },
+          { "markup", { {}, "parse markup" } },
+          { "title", { ArgCompleter{}, "set info title" } } },
         ParameterDesc::Flags::None, 0, 1
     },
     CommandFlags::None,
@@ -2374,8 +2476,8 @@ const CommandDesc try_catch_cmd = {
     }
 };
 
-static Completions complete_face(const Context& context, CompletionFlags flags,
-                                 const String& prefix, ByteCount cursor_pos)
+static Completions complete_face(const Context& context,
+                                 StringView prefix, ByteCount cursor_pos)
 {
     return {0_byte, cursor_pos,
             complete(prefix, cursor_pos, context.faces().flatten_faces() |
@@ -2406,8 +2508,9 @@ const CommandDesc set_face_cmd = {
     "    <fg color>[,<bg color>[,<underline color>]][+<attributes>][@<base>]\n"
     "colors are either a color name, rgb:######, or rgba:######## values.\n"
     "attributes is a combination of:\n"
-    "    u: underline, c: curly underline, i: italic, b: bold,\n"
-    "    r: reverse,   s: strikethrough,   B: blink,  d: dim,\n"
+    "    u: underline, c: curly underline, U: double underline,\n"
+    "    i: italic,            b: bold,            r: reverse,\n"
+    "    s: strikethrough,     B: blink,           d: dim,\n"
     "    f: final foreground,              g: final background,\n"
     "    a: final attributes,              F: same as +fga\n"
     "facespec can as well just be the name of another face.\n"
@@ -2415,7 +2518,7 @@ const CommandDesc set_face_cmd = {
     ParameterDesc{{}, ParameterDesc::Flags::None, 3, 3},
     CommandFlags::None,
     face_doc_helper,
-    make_completer(complete_scope, complete_face, complete_face),
+    make_completer(menu(complete_scope), complete_face, complete_face),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
         get_scope(parser[0], context).faces().add_face(parser[1], parser[2], true);
@@ -2432,7 +2535,7 @@ const CommandDesc unset_face_cmd = {
     double_params,
     CommandFlags::None,
     face_doc_helper,
-    make_completer(complete_scope, complete_face),
+    make_completer(menu(complete_scope), menu(complete_face)),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
        get_scope(parser[0], context).faces().remove_face(parser[1]);
@@ -2468,8 +2571,8 @@ const CommandDesc set_register_cmd = {
     CommandFlags::None,
     CommandHelper{},
     make_completer(
-         [](const Context& context, CompletionFlags flags,
-            const String& prefix, ByteCount cursor_pos) -> Completions {
+         [](const Context& context,
+            StringView prefix, ByteCount cursor_pos) -> Completions {
              return { 0_byte, cursor_pos,
                       RegisterManager::instance().complete_register_name(prefix, cursor_pos) };
         }),
@@ -2486,9 +2589,9 @@ const CommandDesc select_cmd = {
     "\n"
     "selection_desc format is <anchor_line>.<anchor_column>,<cursor_line>.<cursor_column>",
     ParameterDesc{{
-            {"timestamp", {true, "specify buffer timestamp at which those selections are valid"}},
-            {"codepoint", {false, "columns are specified in codepoints, not bytes"}},
-            {"display-column", {false, "columns are specified in display columns, not bytes"}}
+            {"timestamp", {ArgCompleter{}, "specify buffer timestamp at which those selections are valid"}},
+            {"codepoint", {{}, "columns are specified in codepoints, not bytes"}},
+            {"display-column", {{}, "columns are specified in display columns, not bytes"}}
         },
         ParameterDesc::Flags::SwitchesOnlyAtStart, 1
     },
@@ -2505,6 +2608,7 @@ const CommandDesc select_cmd = {
         else if (parser.get_switch("display-column"))
             column_type = ColumnType::DisplayColumn;
         ColumnCount tabstop = context.options()["tabstop"].get<int>();
+        ScopedSelectionEdition selection_edition{context};
         context.selections_write_only() = selection_list_from_strings(buffer, column_type, parser.positionals_from(0), timestamp, 0, tabstop);
     }
 };
@@ -2516,21 +2620,16 @@ const CommandDesc change_directory_cmd = {
     single_optional_param,
     CommandFlags::None,
     CommandHelper{},
-    make_completer(
-         [](const Context& context, CompletionFlags flags,
-            const String& prefix, ByteCount cursor_pos) -> Completions {
-             return { 0_byte, cursor_pos,
-                      complete_filename(prefix,
-                                        context.options()["ignored_files"].get<Regex>(),
-                                        cursor_pos, FilenameFlags::OnlyDirectories) };
-        }),
-    [](const ParametersParser& parser, Context&, const ShellContext&)
+    make_completer(filename_arg_completer<true>),
+    [](const ParametersParser& parser, Context& ctx, const ShellContext&)
     {
         StringView target = parser.positional_count() == 1 ? StringView{parser[0]} : "~";
-        if (chdir(parse_filename(target).c_str()) != 0)
+        auto path = real_path(parse_filename(target));
+        if (chdir(path.c_str()) != 0)
             throw runtime_error(format("unable to change to directory: '{}'", target));
         for (auto& buffer : BufferManager::instance())
             buffer->update_display_name();
+        ctx.hooks().run_hook(Hook::EnterDirectory, path, ctx);
     }
 };
 
@@ -2542,10 +2641,12 @@ const CommandDesc rename_session_cmd = {
     CommandFlags::None,
     CommandHelper{},
     make_single_word_completer([](const Context&){ return Server::instance().session(); }),
-    [](const ParametersParser& parser, Context&, const ShellContext&)
+    [](const ParametersParser& parser, Context& ctx, const ShellContext&)
     {
+        String old_name = Server::instance().session();
         if (not Server::instance().rename_session(parser[0]))
             throw runtime_error(format("unable to rename current session: '{}' may be already in use", parser[0]));
+        ctx.hooks().run_hook(Hook::SessionRenamed, format("{}:{}", old_name, Server::instance().session()), ctx);
     }
 };
 
@@ -2573,31 +2674,31 @@ const CommandDesc declare_user_mode_cmd = {
     CommandCompleter{},
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
-        context.keymaps().add_user_mode(std::move(parser[0]));
+        context.keymaps().add_user_mode(parser[0]);
     }
 };
 
 // We need ownership of the mode_name in the lock case
-void enter_user_mode(Context& context, String mode_name, KeymapMode mode, bool lock)
+void enter_user_mode(Context& context, NormalParams params, String mode_name, KeymapMode mode, bool lock)
 {
     on_next_key_with_autoinfo(context, format("user.{}", mode_name), KeymapMode::None,
-                             [mode_name, mode, lock](Key key, Context& context) mutable {
+                             [params, mode_name, mode, lock](Key key, Context& context) mutable {
         if (key == Key::Escape)
             return;
-        if (not context.keymaps().is_mapped(key, mode))
-            return;
 
-        auto& mapping = context.keymaps().get_mapping(key, mode);
-        ScopedSetBool disable_keymaps(context.keymaps_disabled());
+        if (auto* mapping = context.keymaps().get_mapping(key, mode))
+        {
+            ScopedSetBool disable_keymaps(context.keymaps_disabled());
 
-        InputHandler::ScopedForceNormal force_normal{context.input_handler(), {}};
+            InputHandler::ScopedForceNormal force_normal{context.input_handler(), params};
 
-        ScopedEdition edition(context);
-        for (auto& key : mapping.keys)
-            context.input_handler().handle_key(key);
+            ScopedEdition edition(context);
+            for (auto& key : auto(mapping->keys)) // copy to allow reentrant unmap
+                context.input_handler().handle_key(key);
+        }
 
         if (lock)
-            enter_user_mode(context, std::move(mode_name), mode, true);
+            enter_user_mode(context, params, std::move(mode_name), mode, true);
     }, lock ? format("{} (lock)", mode_name) : mode_name,
     build_autoinfo_for_mapping(context, mode, {}));
 }
@@ -2605,21 +2706,24 @@ void enter_user_mode(Context& context, String mode_name, KeymapMode mode, bool l
 const CommandDesc enter_user_mode_cmd = {
     "enter-user-mode",
     nullptr,
-    "enter-user-mode [<switches>] <name>: enable <name> keymap mode for next key",
+    "enter-user-mode [<switches>] <name> [<count>] [<register>]: enable <name> keymap mode for next key",
     ParameterDesc{
-        { { "lock", { false, "stay in mode until <esc> is pressed" } } },
-        ParameterDesc::Flags::SwitchesOnlyAtStart, 1, 1
+        { { "lock", { {}, "stay in mode until <esc> is pressed" } },
+          { "count", { ArgCompleter{}, "count to forward to normal mode parameters" } },
+          { "register", { ArgCompleter{}, "register to forward to normal mode parameters" } } },
+        ParameterDesc::Flags::None, 1, 1
     },
     CommandFlags::None,
     CommandHelper{},
-    [](const Context& context, CompletionFlags flags,
+    [](const Context& context,
        CommandParameters params, size_t token_to_complete,
        ByteCount pos_in_token) -> Completions
     {
         if (token_to_complete == 0)
         {
             return { 0_byte, params[0].length(),
-                     complete(params[0], pos_in_token, context.keymaps().user_modes()) };
+                     complete(params[0], pos_in_token, context.keymaps().user_modes()),
+                     Completions::Flags::Menu };
         }
         return {};
     },
@@ -2627,7 +2731,11 @@ const CommandDesc enter_user_mode_cmd = {
     {
         auto lock = (bool)parser.get_switch("lock");
         KeymapMode mode = parse_keymap_mode(parser[0], context.keymaps().user_modes());
-        enter_user_mode(context, std::move(parser[0]), mode, lock);
+        NormalParams params{
+            parser.get_switch("count").map(str_to_int_ifp).value_or(0),
+            parser.get_switch("register").map([](auto&& s) { return s.empty() ? '\0' : s[0]; }).value_or('\0')
+        };
+        enter_user_mode(context, params, parser[0], mode, lock);
     }
 };
 
@@ -2636,7 +2744,7 @@ const CommandDesc provide_module_cmd = {
     nullptr,
     "provide-module [<switches>] <name> <cmds>: declares a module <name> provided by <cmds>",
     ParameterDesc{
-        { { "override", { false, "allow overriding an existing module" } } },
+        { { "override", { {}, "allow overriding an existing module" } } },
         ParameterDesc::Flags::None,
         2, 2
     },
@@ -2664,10 +2772,10 @@ const CommandDesc require_module_cmd = {
     single_param,
     CommandFlags::None,
     CommandHelper{},
-    make_completer(
-         [](const Context&, CompletionFlags, const String& prefix, ByteCount cursor_pos) {
+    make_completer(menu(
+         [](const Context&, StringView prefix, ByteCount cursor_pos) {
             return CommandManager::instance().complete_module_name(prefix.substr(0, cursor_pos));
-        }),
+        })),
     [](const ParametersParser& parser, Context& context, const ShellContext&)
     {
         CommandManager::instance().load_module(parser[0], context);
@@ -2697,6 +2805,7 @@ void register_commands()
     register_command(write_all_quit_cmd);
     register_command(kill_cmd);
     register_command(force_kill_cmd);
+    register_command(daemonize_session_cmd);
     register_command(quit_cmd);
     register_command(force_quit_cmd);
     register_command(write_quit_cmd);
@@ -2714,6 +2823,7 @@ void register_commands()
     register_command(remove_hook_cmd);
     register_command(trigger_user_hook_cmd);
     register_command(define_command_cmd);
+    register_command(complete_command_cmd);
     register_command(alias_cmd);
     register_command(unalias_cmd);
     register_command(echo_cmd);
@@ -2728,7 +2838,6 @@ void register_commands()
     register_command(execute_keys_cmd);
     register_command(evaluate_commands_cmd);
     register_command(prompt_cmd);
-    register_command(menu_cmd);
     register_command(on_key_cmd);
     register_command(info_cmd);
     register_command(try_catch_cmd);

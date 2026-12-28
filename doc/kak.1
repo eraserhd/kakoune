@@ -10,7 +10,7 @@
 .Op Fl d
 .Op Fl n
 .Op Fl ro
-.Op Fl c Ar session_id | Fl s Ar session_id
+.Op Fl c Ar session_id | Fl C Ar session_id | Fl s Ar session_id
 .Op Fl ui Ar ui_type
 .Op Fl e Ar command
 .Op Fl E Ar command
@@ -131,6 +131,11 @@ Send the commands written on the standard input to session
 Connect to the given session
 .Ar session_id .
 .
+.It Fl C Ar session_id
+Connect to the given session
+.Ar session_id 
+or create it if it does not exist.
+.
 .It Fl s Ar session_id
 Set the current session name to
 .Ar session_id .
@@ -179,6 +184,10 @@ If unset,
 .Pa $XDG_CONFIG_HOME/kak
 is used.
 .
+.It Ev KAKOUNE_RUNTIME
+Overrides the location of the directory containing the Kakoune support files.
+If unset, location is determined from Kakoune's binary location.
+.
 .It Ev XDG_CONFIG_HOME
 Path to the user's configuration directory.
 If unset,
@@ -198,7 +207,9 @@ In the paths documented below,
 refers to the runtime directory, whose value is determined in relation
 to the path to
 .Nm Ap s
-binary location:
+binary location if 
+.Pa $KAKOUNE_RUNTIME
+is not set:
 .Pa <rtdir>
 =
 .Pa <path_to_kak_binary>/../share/kak .

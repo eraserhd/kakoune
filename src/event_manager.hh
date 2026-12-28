@@ -4,9 +4,9 @@
 #include "clock.hh"
 #include "meta.hh"
 #include "utils.hh"
+#include "optional.hh"
 #include "vector.hh"
-
-#include <functional>
+#include "function.hh"
 
 #include <sys/select.h>
 #include <csignal>
@@ -33,7 +33,7 @@ constexpr bool with_bit_ops(Meta::Type<FdEvents>) { return true; }
 class FDWatcher
 {
 public:
-    using Callback = std::function<void (FDWatcher& watcher, FdEvents events, EventMode mode)>;
+    using Callback = Function<void (FDWatcher& watcher, FdEvents events, EventMode mode)>;
     FDWatcher(int fd, FdEvents events, EventMode mode, Callback callback);
     FDWatcher(const FDWatcher&) = delete;
     FDWatcher& operator=(const FDWatcher&) = delete;
@@ -60,7 +60,7 @@ private:
 class Timer
 {
 public:
-    using Callback = std::function<void (Timer& timer)>;
+    using Callback = Function<void (Timer& timer)>;
 
     Timer(TimePoint date, Callback callback,
           EventMode mode = EventMode::Normal);
@@ -87,14 +87,20 @@ private:
 class EventManager : public Singleton<EventManager>
 {
 public:
+    using Nanoseconds = std::chrono::nanoseconds;
+
     EventManager();
     ~EventManager();
 
-    bool handle_next_events(EventMode mode, sigset_t* sigmask = nullptr, bool block = true);
+    // blocks until next event if no timeout given
+    bool handle_next_events(EventMode mode, sigset_t* sigmask = nullptr,
+                            Optional<Nanoseconds> timeout = {});
 
     // force the watchers associated with fd to be executed
     // on next handle_next_events call.
     void force_signal(int fd);
+
+    static void handle_urgent_events();
 
 private:
     friend class FDWatcher;

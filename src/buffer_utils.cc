@@ -1,7 +1,10 @@
 #include "buffer_utils.hh"
 
 #include "buffer_manager.hh"
+#include "hook_manager.hh"
+#include "coord.hh"
 #include "event_manager.hh"
+#include "option_manager.hh"
 #include "file.hh"
 #include "selection.hh"
 #include "changes.hh"
@@ -19,7 +22,7 @@ namespace Kakoune
 void replace(Buffer& buffer, ArrayView<BufferRange> ranges, ConstArrayView<String> strings)
 {
     ForwardChangesTracker changes_tracker;
-    size_t timestamp  = buffer.timestamp();
+    size_t timestamp = buffer.timestamp();
     for (size_t index = 0; index < ranges.size(); ++index)
     {
         auto& range = ranges[index];
@@ -85,9 +88,10 @@ ByteCount get_byte_to_column(const Buffer& buffer, ColumnCount tabstop, DisplayC
     return (int)(it - line.begin());
 }
 
-static BufferLines parse_lines(const char* pos, const char* end, EolFormat eolformat)
+static BufferLines parse_lines(const char* pos, const char* end, EolFormat eolformat, size_t expected_line_count = 0)
 {
     BufferLines lines;
+    lines.reserve(expected_line_count);
     while (pos < end)
     {
         if (lines.size() >= std::numeric_limits<int>::max())
@@ -97,12 +101,12 @@ static BufferLines parse_lines(const char* pos, const char* end, EolFormat eolfo
         if ((eol - pos) >= std::numeric_limits<int>::max())
             throw runtime_error("line is too long");
 
-        lines.emplace_back(StringData::create({{pos, eol - (eolformat == EolFormat::Crlf and eol != end ? 1 : 0)}, "\n"}));
+        lines.emplace_back(StringData::create(StringView{pos, eol - (eolformat == EolFormat::Crlf and eol != end ? 1 : 0)}, "\n"));
         pos = eol + 1;
     }
 
     if (lines.empty())
-        lines.emplace_back(StringData::create({"\n"}));
+        lines.emplace_back(StringData::create("\n"));
 
     return lines;
 }
@@ -112,7 +116,7 @@ Buffer* create_buffer_from_string(String name, Buffer::Flags flags, StringView d
     return BufferManager::instance().create_buffer(
         std::move(name), flags,
         parse_lines(data.begin(), data.end(), EolFormat::Lf),
-        ByteOrderMark::None, EolFormat::Lf,
+        ByteOrderMark::None, EolFormat::Lf, FinalEol::Present,
         FsStatus{InvalidTime, {}, {}});
 }
 
@@ -125,30 +129,28 @@ decltype(auto) parse_file(StringView filename, Func&& func)
     const char* end = pos + file.st.st_size;
 
     auto bom = ByteOrderMark::None;
-    if (file.st.st_size >= 3 && StringView{pos, 3_byte} == "\xEF\xBB\xBF")
+    if (file.st.st_size >= 3 and StringView{pos, 3_byte} == "\xEF\xBB\xBF")
     {
         bom = ByteOrderMark::Utf8;
         pos += 3;
     }
 
+    size_t line_count = 1;
     bool has_crlf = false, has_lf = false;
-    for (auto it = pos; it != end; ++it)
-    {
-        if (*it == '\n')
-            ((it != pos and *(it-1) == '\r') ? has_crlf : has_lf) = true;
-    }
-    const bool crlf = has_crlf and not has_lf;
-    auto eolformat = crlf ? EolFormat::Crlf : EolFormat::Lf;
-
-    FsStatus fs_status{file.st.st_mtim, file.st.st_size, hash_data(file.data, file.st.st_size)};
-    return func(parse_lines(pos, end, eolformat), bom, eolformat, fs_status);
+    for (auto it = std::find(pos, end, '\n'); it != end; it = std::find(it+1, end, '\n'), ++line_count)
+        ((it != pos and *(it-1) == '\r') ? has_crlf : has_lf) = true;
+    auto eolformat = (has_crlf and not has_lf) ? EolFormat::Crlf : EolFormat::Lf;
+    auto finaleol = pos == end ? FinalEol::IfNotEmpty
+                               : *(end-1) == '\n' ? FinalEol::Present : FinalEol::Missing;
+    FsStatus fs_status{file.st.st_mtim, file.st.st_size, murmur3(file.data, file.st.st_size)};
+    return func(parse_lines(pos, end, eolformat, line_count), bom, eolformat, finaleol, fs_status);
 }
 
 Buffer* open_file_buffer(StringView filename, Buffer::Flags flags)
 {
-    return parse_file(filename, [&](BufferLines&& lines, ByteOrderMark bom, EolFormat eolformat, FsStatus fs_status)  {
+    return parse_file(filename, [&](BufferLines&& lines, ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol, FsStatus fs_status)  {
         return BufferManager::instance().create_buffer(filename.str(), Buffer::Flags::File | flags,
-                                                       std::move(lines), bom, eolformat, fs_status);
+                                                       std::move(lines), bom, eolformat, finaleol, fs_status);
     });
 }
 
@@ -163,13 +165,108 @@ Buffer* open_or_create_file_buffer(StringView filename, Buffer::Flags flags)
 void reload_file_buffer(Buffer& buffer)
 {
     kak_assert(buffer.flags() & Buffer::Flags::File);
-    parse_file(buffer.name(), [&](auto&&... params) {
+    parse_file(buffer.filename(), [&](auto&&... params) {
         buffer.reload(std::forward<decltype(params)>(params)...);
     });
     buffer.flags() &= ~Buffer::Flags::New;
 }
 
-Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, bool scroll)
+void write_buffer_to_fd(Buffer& buffer, int fd, Optional<FinalEol> finaleol)
+{
+    if (not finaleol)
+        finaleol = buffer.options()["finaleol"].get<FinalEol>();
+    auto eolformat = buffer.options()["eolformat"].get<EolFormat>();
+    StringView eoldata;
+    if (eolformat == EolFormat::Crlf)
+        eoldata = "\r\n";
+    else
+        eoldata = "\n";
+    bool write_eol_at_eof = *finaleol == FinalEol::Present or
+                           (*finaleol == FinalEol::IfNotEmpty and (buffer.line_count() != 1 or buffer[0] != "\n"));
+
+    BufferedWriter<false> writer{fd};
+    if (buffer.options()["BOM"].get<ByteOrderMark>() == ByteOrderMark::Utf8)
+        writer.write("\xEF\xBB\xBF");
+
+    for (LineCount i = 0; i < buffer.line_count(); ++i)
+    {
+        // end of lines are written according to eolformat but always
+        // stored as \n
+        StringView linedata = buffer[i];
+        writer.write(linedata.substr(0, linedata.length()-1));
+        if (write_eol_at_eof or i != buffer.line_count()-1)
+            writer.write(eoldata);
+    }
+}
+
+void write_buffer_to_file(Buffer& buffer, StringView filename,
+                          WriteMethod method, WriteFlags flags,
+                          Optional<FinalEol> finaleol)
+{
+    auto zfilename = filename.zstr();
+    struct stat st;
+
+    bool replace = method == WriteMethod::Replace;
+    bool force = flags & WriteFlags::Force;
+
+    if ((replace or force) and (::stat(zfilename, &st) != 0 or
+                                (st.st_mode & S_IFMT) != S_IFREG))
+    {
+        force = false;
+        replace = false;
+    }
+
+    if (force and ::chmod(zfilename, st.st_mode | S_IWUSR) < 0)
+        throw runtime_error(format("unable to change file permissions: {}", strerror(errno)));
+
+    char temp_filename[PATH_MAX];
+    const int fd = replace ? open_temp_file(filename, temp_filename)
+                           : create_file(zfilename);
+    if (fd == -1)
+    {
+        auto saved_errno = errno;
+        if (force)
+            ::chmod(zfilename, st.st_mode);
+        throw file_access_error(filename, strerror(saved_errno));
+    }
+
+    {
+        auto close_fd = OnScopeEnd([fd]{ close(fd); });
+        write_buffer_to_fd(buffer, fd, finaleol);
+        if (flags & WriteFlags::Sync)
+            ::fsync(fd);
+    }
+
+    if (replace and geteuid() == 0 and ::chown(temp_filename, st.st_uid, st.st_gid) < 0)
+        throw runtime_error(format("unable to set replacement file ownership: {}", strerror(errno)));
+    if (replace and ::chmod(temp_filename, st.st_mode) < 0)
+        throw runtime_error(format("unable to set replacement file permissions: {}", strerror(errno)));
+    if (force and not replace and ::chmod(zfilename, st.st_mode) < 0)
+        throw runtime_error(format("unable to restore file permissions: {}", strerror(errno)));
+
+    if (replace and rename(temp_filename, zfilename) != 0)
+    {
+        if (force)
+            ::chmod(zfilename, st.st_mode);
+        throw runtime_error("replacing file failed");
+    }
+
+    if ((buffer.flags() & Buffer::Flags::File) and
+        real_path(filename) == real_path(buffer.filename()))
+        buffer.notify_saved(get_fs_status(real_path(filename)));
+}
+
+void write_buffer_to_backup_file(Buffer& buffer)
+{
+    const int fd = open_temp_file(buffer.filename());
+    if (fd >= 0)
+    {
+        write_buffer_to_fd(buffer, fd);
+        close(fd);
+    }
+}
+
+Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, AutoScroll scroll)
 {
     static ValueId fifo_watcher_id = get_free_value_id();
 
@@ -178,16 +275,18 @@ Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, bool scroll
     if (buffer)
     {
         buffer->flags() |= Buffer::Flags::NoUndo | flags;
-        buffer->reload({StringData::create({"\n"})}, ByteOrderMark::None, EolFormat::Lf, {InvalidTime, {}, {}});
+        buffer->values().clear();
+        buffer->reload({StringData::create("\n")}, ByteOrderMark::None, EolFormat::Lf, FinalEol::Present, {InvalidTime, {}, {}});
+        buffer_manager.make_latest(*buffer);
     }
     else
         buffer = buffer_manager.create_buffer(
             std::move(name), flags | Buffer::Flags::Fifo | Buffer::Flags::NoUndo,
-            {StringData::create({"\n"})}, ByteOrderMark::None, EolFormat::Lf, {InvalidTime, {}, {}});
+            {StringData::create("\n")}, ByteOrderMark::None, EolFormat::Lf, FinalEol::Present, {InvalidTime, {}, {}});
 
     struct FifoWatcher : FDWatcher
     {
-        FifoWatcher(int fd, Buffer& buffer, bool scroll)
+        FifoWatcher(int fd, Buffer& buffer, AutoScroll scroll)
             : FDWatcher(fd, FdEvents::Read, EventMode::Normal,
                         [](FDWatcher& watcher, FdEvents, EventMode mode) {
                             if (mode == EventMode::Normal)
@@ -201,10 +300,11 @@ Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, bool scroll
             kak_assert(m_buffer.flags() & Buffer::Flags::Fifo);
             close_fd();
             m_buffer.run_hook_in_own_context(Hook::BufCloseFifo, "");
-            m_buffer.flags() &= ~(Buffer::Flags::Fifo | Buffer::Flags::NoUndo);
+            if (not m_buffer.values().contains(fifo_watcher_id))
+                m_buffer.flags() &= ~(Buffer::Flags::Fifo | Buffer::Flags::NoUndo);
         }
 
-        void read_fifo() const
+        void read_fifo()
         {
             kak_assert(m_buffer.flags() & Buffer::Flags::Fifo);
 
@@ -216,11 +316,11 @@ Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, bool scroll
             bool closed = false;
             size_t loop = 0;
             char data[buffer_size];
-            BufferCoord insert_coord = m_buffer.back_coord();
+            Optional<BufferCoord> insert_begin;
             const int fifo = fd();
 
             {
-                auto restore_flags = on_scope_end([this, flags=m_buffer.flags()] { m_buffer.flags() = flags; });
+                auto restore_flags = OnScopeEnd([this, flags=m_buffer.flags()] { m_buffer.flags() = flags; });
                 m_buffer.flags() &= ~Buffer::Flags::ReadOnly;
                 do
                 {
@@ -233,73 +333,59 @@ Buffer* create_fifo_buffer(String name, int fd, Buffer::Flags flags, bool scroll
                     }
 
                     auto pos = m_buffer.back_coord();
-                    const bool prevent_scrolling = pos == BufferCoord{0,0} and not m_scroll;
-                    if (prevent_scrolling)
+                    const bool is_first = pos == BufferCoord{0,0};
+                    if ((m_scroll == AutoScroll::No and (is_first or m_had_trailing_newline))
+                        or (m_scroll == AutoScroll::NotInitially and is_first))
                         pos = m_buffer.next(pos);
 
-                    m_buffer.insert(pos, StringView(data, data+count));
+                    auto inserted_range = m_buffer.insert(pos, StringView(data, data+count));
+                    if (not insert_begin)
+                        insert_begin = inserted_range.begin;
+                    pos = inserted_range.end;
 
-                    if (prevent_scrolling)
+                    bool have_trailing_newline = (data[count-1] == '\n');
+                    if (m_scroll != AutoScroll::Yes)
                     {
-                        m_buffer.erase({0,0}, m_buffer.next({0,0}));
-                        // in the other case, the buffer will have automatically
-                        // inserted a \n to guarantee its invariant.
-                        if (data[count-1] == '\n')
-                            m_buffer.insert(m_buffer.end_coord(), "\n");
+                        if (is_first)
+                        {
+                            m_buffer.erase({0,0}, m_buffer.next({0,0}));
+                            --insert_begin->line;
+                            if (m_scroll == AutoScroll::NotInitially and have_trailing_newline)
+                                m_buffer.insert(m_buffer.end_coord(), "\n");
+                        }
+                        else if (m_scroll == AutoScroll::No and
+                                 not m_had_trailing_newline and have_trailing_newline)
+                            m_buffer.erase(m_buffer.prev(pos), pos);
                     }
+                    m_had_trailing_newline = have_trailing_newline;
                 }
-                while (++loop < max_loop  and fd_readable(fifo));
+                while (++loop < max_loop and fd_readable(fifo));
             }
 
-            if (insert_coord != m_buffer.back_coord())
+            if (insert_begin)
+            {
+                auto insert_back = (m_had_trailing_newline and m_scroll == AutoScroll::No)
+                                 ? m_buffer.back_coord() : m_buffer.prev(m_buffer.back_coord());
                 m_buffer.run_hook_in_own_context(
                     Hook::BufReadFifo,
-                    selection_to_string(ColumnType::Byte, m_buffer, {insert_coord, m_buffer.back_coord()}));
+                    selection_to_string(ColumnType::Byte, m_buffer, {*insert_begin, insert_back}));
+            }
 
             if (closed)
                 m_buffer.values().erase(fifo_watcher_id); // will delete this
         }
 
         Buffer& m_buffer;
-        bool m_scroll;
+        AutoScroll m_scroll;
+        bool m_had_trailing_newline = false;
     };
 
-    buffer->values()[fifo_watcher_id] = Value(std::make_unique<FifoWatcher>(fd, *buffer, scroll));
+    buffer->values()[fifo_watcher_id] = Value(Meta::Type<FifoWatcher>{}, fd, *buffer, scroll);
     buffer->flags() = flags | Buffer::Flags::Fifo | Buffer::Flags::NoUndo;
     buffer->run_hook_in_own_context(Hook::BufOpenFifo, buffer->name());
 
     return buffer;
 }
-
-void write_to_debug_buffer(StringView str)
-{
-    if (not BufferManager::has_instance())
-    {
-        write(2, str);
-        write(2, "\n");
-        return;
-    }
-
-    constexpr StringView debug_buffer_name = "*debug*";
-    // Try to ensure we keep an empty line at the end of the debug buffer
-    // where the user can put its cursor to scroll with new messages
-    const bool eol_back = not str.empty() and str.back() == '\n';
-    if (Buffer* buffer = BufferManager::instance().get_buffer_ifp(debug_buffer_name))
-    {
-        buffer->flags() &= ~Buffer::Flags::ReadOnly;
-        auto restore = on_scope_end([buffer] { buffer->flags() |= Buffer::Flags::ReadOnly; });
-
-        buffer->insert(buffer->back_coord(), eol_back ? str : str + "\n");
-    }
-    else
-    {
-        String line = str + (eol_back ? "\n" : "\n\n");
-        create_buffer_from_string(
-            debug_buffer_name.str(), Buffer::Flags::NoUndo | Buffer::Flags::Debug | Buffer::Flags::ReadOnly,
-            line);
-    }
-}
-
 
 auto to_string(Buffer::HistoryId id)
 {
@@ -317,7 +403,7 @@ static String modification_as_string(const Buffer::Modification& modification)
                   modification.content->strview());
 }
 
-Vector<String> history_as_strings(const Vector<Buffer::HistoryNode>& history)
+Vector<String> history_as_strings(ConstArrayView<Buffer::HistoryNode> history)
 {
     Vector<String> res;
     for (auto& node : history)

@@ -2,7 +2,7 @@
 
 #include "exception.hh"
 #include "ranges.hh"
-#include "string_utils.hh"
+#include "format.hh"
 
 #include <cstdio>
 
@@ -32,13 +32,6 @@ static constexpr const char* color_names[] = {
 bool is_color_name(StringView color)
 {
     return contains(color_names, color);
-}
-
-void Color::validate_alpha()
-{
-    static_assert(RGB == 17);
-    if (a < RGB)
-        throw runtime_error("Colors alpha must be > 16");
 }
 
 Color str_to_color(StringView color)
@@ -78,9 +71,9 @@ String to_string(Color color)
     {
         char buffer[14];
         if (color.a == 255)
-            sprintf(buffer, "rgb:%02x%02x%02x", color.r, color.g, color.b);
+            format_to(buffer, "rgb:{:02}{:02}{:02}", hex(color.r), hex(color.g), hex(color.b));
         else
-            sprintf(buffer, "rgba:%02x%02x%02x%02x", color.r, color.g, color.b, color.a);
+            format_to(buffer, "rgba:{:02}{:02}{:02}{:02}", hex(color.r), hex(color.g), hex(color.b), hex(color.a));
         return buffer;
     }
     else

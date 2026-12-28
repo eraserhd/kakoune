@@ -9,19 +9,20 @@ namespace Kakoune
 
 enum class Attribute : int
 {
-    Normal         = 0,
-    Underline      = 1 << 1,
-    CurlyUnderline = 1 << 2,
-    Reverse        = 1 << 3,
-    Blink          = 1 << 4,
-    Bold           = 1 << 5,
-    Dim            = 1 << 6,
-    Italic         = 1 << 7,
-    Strikethrough  = 1 << 8,
-    FinalFg        = 1 << 9,
-    FinalBg        = 1 << 10,
-    FinalAttr      = 1 << 11,
-    Final          = FinalFg | FinalBg | FinalAttr
+    Normal          = 0,
+    Underline       = 1 << 1,
+    CurlyUnderline  = 1 << 2,
+    DoubleUnderline = 1 << 3,
+    Reverse         = 1 << 4,
+    Blink           = 1 << 5,
+    Bold            = 1 << 6,
+    Dim             = 1 << 7,
+    Italic          = 1 << 8,
+    Strikethrough   = 1 << 9,
+    FinalFg         = 1 << 10,
+    FinalBg         = 1 << 11,
+    FinalAttr       = 1 << 12,
+    Final           = FinalFg | FinalBg | FinalAttr
 };
 
 constexpr bool with_bit_ops(Meta::Type<Attribute>) { return true; }
@@ -33,18 +34,7 @@ struct Face
     Attribute attributes = Attribute::Normal;
     Color underline = Color::Default;
 
-    friend constexpr bool operator==(const Face& lhs, const Face& rhs)
-    {
-        return lhs.fg == rhs.fg and
-               lhs.bg == rhs.bg and
-               lhs.underline == rhs.underline and
-               lhs.attributes == rhs.attributes;
-    }
-
-    friend constexpr bool operator!=(const Face& lhs, const Face& rhs)
-    {
-        return not (lhs == rhs);
-    }
+    friend constexpr bool operator==(const Face& lhs, const Face& rhs) = default;
 
     friend constexpr size_t hash_value(const Face& val)
     {
@@ -78,7 +68,7 @@ inline Face merge_faces(const Face& base, const Face& face)
 
     return Face{ choose(&Face::fg, Attribute::FinalFg),
                  choose(&Face::bg, Attribute::FinalBg),
-                 face.attributes & Attribute::FinalAttr ? face.attributes :
+                 face.attributes & Attribute::FinalAttr ? face.attributes | Attribute{base.attributes & Attribute::Final} :
                  base.attributes & Attribute::FinalAttr ? base.attributes :
                  face.attributes | base.attributes,
                  choose(&Face::underline, Attribute{0}) };

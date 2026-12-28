@@ -41,18 +41,8 @@ struct LineAndColumn
         return *static_cast<EffectiveType*>(this);
     }
 
-    [[gnu::always_inline]]
-    constexpr auto operator<=> (EffectiveType other) const
-    {
-        return (line != other.line) ? line <=> other.line
-                                    : column <=> other.column;
-    }
-
-    [[gnu::always_inline]]
-    constexpr bool operator== (EffectiveType other) const
-    {
-        return line == other.line and column == other.column;
-    }
+    constexpr friend auto operator<=>(const LineAndColumn& lhs, const LineAndColumn& rhs) = default;
+    constexpr friend bool operator==(const LineAndColumn& lhs, const LineAndColumn& rhs) = default;
 
     friend constexpr size_t hash_value(const EffectiveType& val)
     {
@@ -65,6 +55,9 @@ struct BufferCoord : LineAndColumn<BufferCoord, LineCount, ByteCount>
     [[gnu::always_inline]]
     constexpr BufferCoord(LineCount line = 0, ByteCount column = 0)
         : LineAndColumn{line, column} {}
+
+    constexpr friend auto operator<=>(const BufferCoord& lhs, const BufferCoord& rhs) = default;
+    constexpr friend bool operator==(const BufferCoord& lhs, const BufferCoord& rhs) = default;
 };
 
 struct DisplayCoord : LineAndColumn<DisplayCoord, LineCount, ColumnCount>
@@ -73,20 +66,24 @@ struct DisplayCoord : LineAndColumn<DisplayCoord, LineCount, ColumnCount>
     constexpr DisplayCoord(LineCount line = 0, ColumnCount column = 0)
         : LineAndColumn{line, column} {}
 
+    constexpr friend auto operator<=>(const DisplayCoord& lhs, const DisplayCoord& rhs) = default;
+    constexpr friend bool operator==(const DisplayCoord& lhs, const DisplayCoord& rhs) = default;
+
     static constexpr const char* option_type_name = "coord";
 };
 
 struct BufferCoordAndTarget : BufferCoord
 {
     [[gnu::always_inline]]
-    constexpr BufferCoordAndTarget(LineCount line = 0, ByteCount column = 0, ColumnCount target = -1)
-        : BufferCoord{line, column}, target{target} {}
+    constexpr BufferCoordAndTarget(LineCount line = 0, ByteCount column = 0, ColumnCount target = -1, ColumnCount display_target=-1)
+        : BufferCoord{line, column}, target{target}, display_target{display_target} {}
 
     [[gnu::always_inline]]
-    constexpr BufferCoordAndTarget(BufferCoord coord, ColumnCount target = -1)
-        : BufferCoord{coord}, target{target} {}
+    constexpr BufferCoordAndTarget(BufferCoord coord, ColumnCount target = -1, ColumnCount display_target=-1)
+        : BufferCoord{coord}, target{target}, display_target{display_target} {}
 
     ColumnCount target;
+    ColumnCount display_target;
 };
 
 constexpr size_t hash_value(const BufferCoordAndTarget& val)

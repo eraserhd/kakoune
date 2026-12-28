@@ -1,21 +1,22 @@
 #ifndef window_hh_INCLUDED
 #define window_hh_INCLUDED
 
-#include "client.hh"
 #include "display_buffer.hh"
 #include "highlighter_group.hh"
-#include "option_manager.hh"
+#include "option.hh"
 #include "optional.hh"
 #include "safe_ptr.hh"
+#include "selection.hh"
 #include "scope.hh"
 
 namespace Kakoune
 {
 
 enum class Hook;
+class Client;
 
 // A Window is a view onto a Buffer
-class Window final : public SafeCountable, public Scope, private OptionManagerWatcher
+class Window final : public SafeCountable, public Scope, private OptionWatcher
 {
 public:
     Window(Buffer& buffer);
@@ -37,23 +38,24 @@ public:
 
     const DisplayBuffer& update_display_buffer(const Context& context);
 
-    Optional<DisplayCoord> display_position(BufferCoord coord) const;
-    BufferCoord buffer_coord(DisplayCoord coord) const;
+    Optional<DisplayCoord> display_coord(BufferCoord coord) const;
+    Optional<BufferCoord> buffer_coord(DisplayCoord coord) const;
 
     Buffer& buffer() const { return *m_buffer; }
 
     bool needs_redraw(const Context& context) const;
-    void force_redraw() { m_last_setup = Setup{}; }
 
-    void set_client(Client* client) { m_client = client; }
+    void set_client(Client* client);
 
     void clear_display_buffer();
     void run_resize_hook_ifn();
 
-    DisplaySetup compute_display_setup(const Context& context) const;
+    const DisplaySetup& last_display_setup() const { return m_last_display_setup; }
+
 private:
     Window(const Window&) = delete;
 
+    DisplaySetup compute_display_setup(const Context& context) const;
     void on_option_changed(const Option& option) override;
 
     friend class ClientManager;
@@ -69,6 +71,7 @@ private:
 
     Highlighters m_builtin_highlighters;
     bool m_resize_hook_pending = false;
+    DisplaySetup m_last_display_setup;
 
     struct Setup
     {
@@ -77,7 +80,7 @@ private:
         size_t timestamp;
         size_t faces_hash;
         size_t main_selection;
-        Vector<BufferRange, MemoryDomain::Display> selections;
+        Vector<BasicSelection, MemoryDomain::Display> selections;
     };
     Setup build_setup(const Context& context) const;
     Setup m_last_setup;

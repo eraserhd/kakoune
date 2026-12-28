@@ -7,6 +7,8 @@
 #include "utf8.hh"
 
 #include <climits>
+#include <cstddef>
+#include <cstring>
 
 namespace Kakoune
 {
@@ -21,7 +23,7 @@ public:
 
     friend constexpr size_t hash_value(const Type& str)
     {
-        return hash_data(str.data(), (int)str.length());
+        return fnv1a(str.data(), (int)str.length());
     }
 
     using iterator = CharType*;
@@ -36,10 +38,10 @@ public:
     const_iterator begin() const { return type().data(); }
 
     [[gnu::always_inline]]
-    iterator end() { return type().data() + (int)type().length(); }
+    iterator end() { return type().data() + type().length(); }
 
     [[gnu::always_inline]]
-    const_iterator end() const { return type().data() + (int)type().length(); }
+    const_iterator end() const { return type().data() + type().length(); }
 
     reverse_iterator rbegin() { return reverse_iterator{end()}; }
     const_reverse_iterator rbegin() const { return const_reverse_iterator{end()}; }
@@ -67,6 +69,9 @@ public:
     [[gnu::always_inline]]
     bool empty() const { return type().length() == 0_byte; }
 
+    bool starts_with(StringView str) const;
+    bool ends_with(StringView str) const;
+
     ByteCount byte_count_to(CharCount count) const
     { return utf8::advance(begin(), end(), count) - begin(); }
 
@@ -74,14 +79,14 @@ public:
     { return utf8::advance(begin(), end(), count) - begin(); }
 
     CharCount char_count_to(ByteCount count) const
-    { return utf8::distance(begin(), begin() + (int)count); }
+    { return utf8::distance(begin(), begin() + count); }
 
     ColumnCount column_count_to(ByteCount count) const
-    { return utf8::column_distance(begin(), begin() + (int)count); }
+    { return utf8::column_distance(begin(), begin() + count); }
 
-    StringView substr(ByteCount from, ByteCount length = INT_MAX) const;
-    StringView substr(CharCount from, CharCount length = INT_MAX) const;
-    StringView substr(ColumnCount from, ColumnCount length = INT_MAX) const;
+    StringView substr(ByteCount from, ByteCount length = -1) const;
+    StringView substr(CharCount from, CharCount length = -1) const;
+    StringView substr(ColumnCount from, ColumnCount length = -1) const;
 
 private:
     [[gnu::always_inline]]
@@ -104,21 +109,9 @@ public:
     String() {}
     String(const char* content) : m_data(content, (size_t)strlen(content)) {}
     String(const char* content, ByteCount len) : m_data(content, (size_t)len) {}
-    explicit String(Codepoint cp, CharCount count = 1)
-    {
-        reserve(utf8::codepoint_size(cp) * (int)count);
-        while (count-- > 0)
-            utf8::dump(std::back_inserter(*this), cp);
-    }
-    explicit String(Codepoint cp, ColumnCount count)
-    {
-        int cp_count = (int)(count / std::max(codepoint_width(cp), 1_col));
-        reserve(utf8::codepoint_size(cp) * cp_count);
-        while (cp_count-- > 0)
-            utf8::dump(std::back_inserter(*this), cp);
-    }
     String(const char* begin, const char* end) : m_data(begin, end-begin) {}
-
+    explicit String(Codepoint cp, CharCount count = 1);
+    explicit String(Codepoint cp, ColumnCount count);
     explicit String(StringView str);
 
     struct NoCopy{};
@@ -153,17 +146,22 @@ public:
 
     // String data storage using small string optimization.
     //
-    // the LSB of the last byte is used to flag if we are using the small buffer
-    // or an allocated one. On big endian systems that means the allocated
-    // capacity must be pair, on little endian systems that means the allocated
-    // capacity cannot use its most significant byte, so we effectively limit
-    // capacity to 2^24 on 32bit arch, and 2^60 on 64.
+    // The MSB of the last byte is used to flag if we are using the allocated buffer
+    // (1) or in-situ storage, the small one (0). That means the allocated capacity
+    // cannot use its most significant byte, so we effectively limit capacity to
+    // 2^24 on 32bit arch, and 2^56 on 64bit.
+    //
+    // There is also a special NoCopy mode in which the data referred to is un-owned.
+    // It is indicated by being in Long mode with capacity == 0.
     struct Data
     {
         using Alloc = Allocator<char, MemoryDomain::String>;
 
         Data() { set_empty(); }
-        Data(NoCopy, const char* data, size_t size) : u{Long{const_cast<char*>(data), size, 0}} {}
+        Data(NoCopy, const char* data, size_t size) : u{Long{const_cast<char*>(data),
+                                                             size,
+                                                             /*capacity=*/0,
+                                                             /*mode=*/Long::active_mask}} {}
 
         Data(const char* data, size_t size, size_t capacity);
         Data(const char* data, size_t size) : Data(data, size, size) {}
@@ -174,8 +172,8 @@ public:
         Data& operator=(const Data& other);
         Data& operator=(Data&& other) noexcept;
 
-        bool is_long() const { return (u.s.size & 1) == 0; }
-        size_t size() const { return is_long() ? u.l.size : (u.s.size >> 1); }
+        bool is_long() const { return (u.l.mode & Long::active_mask) != 0; }
+        size_t size() const { return is_long() ? u.l.size : (Short::capacity - u.s.remaining_size); }
         size_t capacity() const { return is_long() ? u.l.capacity : Short::capacity; }
 
         const char* data() const { return is_long() ? u.l.ptr : u.s.string; }
@@ -191,20 +189,27 @@ public:
     private:
         struct Long
         {
-            static constexpr size_t max_capacity =
-                (size_t)1 << 8 * (sizeof(size_t) - 1);
+            static constexpr size_t capacity_bits = CHAR_BIT * (sizeof(size_t) - 1);
+            static constexpr size_t max_capacity = ((size_t)1 << capacity_bits) - 1;
 
             char* ptr;
             size_t size;
-            size_t capacity;
+            size_t capacity : capacity_bits;
+            unsigned char mode;
+            static constexpr unsigned char active_mask = 0b1000'0000;
         };
+        static_assert(sizeof(Long) == sizeof(char*) * 3);
 
         struct Short
         {
-            static constexpr size_t capacity = sizeof(Long) - 2;
-            char string[capacity+1];
-            unsigned char size;
+            static constexpr size_t capacity = sizeof(Long) - 1;
+            char string[capacity];
+            // When string is full remaining_size will be 0 and be the null terminator.
+            // When string is empty remaining size will be 23 (0b00010111)
+            // and not collide with Long::active_mask.
+            unsigned char remaining_size;
         };
+        static_assert(offsetof(Long, mode) == offsetof(Short, remaining_size));
 
         union
         {
@@ -214,11 +219,11 @@ public:
 
         void release()
         {
-            if (is_long() and u.l.capacity != 0)
+            if (is_long() and (u.l.capacity != 0))
                 Alloc{}.deallocate(u.l.ptr, u.l.capacity+1);
         }
 
-        void set_empty() { u.s.size = 1; u.s.string[0] = 0; }
+        void set_empty() { u.s.remaining_size = Short::capacity; u.s.string[0] = '\0'; }
         void set_short(const char* data, size_t size);
     };
 
@@ -281,29 +286,40 @@ inline String String::no_copy(StringView str) { return {NoCopy{}, str}; }
 template<typename Type, typename CharType>
 inline StringView StringOps<Type, CharType>::substr(ByteCount from, ByteCount length) const
 {
-    if (length < 0)
-        length = INT_MAX;
-    const auto str_len = type().length();
-    kak_assert(from >= 0 and from <= str_len);
-    return StringView{ type().data() + (int)from, std::min(str_len - from, length) };
+    const auto str_length = type().length();
+    const auto max_length = str_length - from;
+    kak_assert(from >= 0 and max_length >= 0);
+    return StringView{type().data() + (int)from, length >= 0 and length < max_length ? length : max_length};
 }
 
 template<typename Type, typename CharType>
 inline StringView StringOps<Type, CharType>::substr(CharCount from, CharCount length) const
 {
-    if (length < 0)
-        length = INT_MAX;
     auto beg = utf8::advance(begin(), end(), from);
-    return StringView{ beg, utf8::advance(beg, end(), length) };
+    return StringView{beg, length >= 0 ? utf8::advance(beg, end(), length) : end()};
 }
 
 template<typename Type, typename CharType>
 inline StringView StringOps<Type, CharType>::substr(ColumnCount from, ColumnCount length) const
 {
-    if (length < 0)
-        length = INT_MAX;
     auto beg = utf8::advance(begin(), end(), from);
-    return StringView{ beg, utf8::advance(beg, end(), length) };
+    return StringView{beg, (length >= 0) ? utf8::advance(beg, end(), length) : end()};
+}
+
+template<typename Type, typename CharType>
+inline bool StringOps<Type, CharType>::starts_with(StringView str) const
+{
+    if (type().length() < str.length())
+        return false;
+    return substr(0, str.length()) == str;
+}
+
+template<typename Type, typename CharType>
+inline bool StringOps<Type, CharType>::ends_with(StringView str) const
+{
+    if (type().length() < str.length())
+        return false;
+    return substr(type().length() - str.length()) == str;
 }
 
 inline String& operator+=(String& lhs, StringView rhs)
@@ -325,25 +341,28 @@ inline String operator+(StringView lhs, StringView rhs)
 inline bool operator==(const StringView& lhs, const StringView& rhs)
 {
     return lhs.length() == rhs.length() and
-       std::equal(lhs.begin(), lhs.end(), rhs.begin());
+           (lhs.empty() or std::memcmp(lhs.begin(), rhs.begin(), (size_t)lhs.length()) == 0);
 }
 
-[[gnu::always_inline]]
-inline bool operator!=(const StringView& lhs, const StringView& rhs)
-{ return not (lhs == rhs); }
-
-inline bool operator<(const StringView& lhs, const StringView& rhs)
+inline auto operator<=>(const StringView& lhs, const StringView& rhs)
 {
-    return std::lexicographical_compare(lhs.begin(), lhs.end(),
-                                        rhs.begin(), rhs.end());
+    auto lit = lhs.begin(), lend = lhs.end(), rit = rhs.begin(), rend = rhs.end();
+    while (lit != lend and rit != rend) {
+         if (auto cmp = *lit++ <=> *rit++; cmp != 0)
+             return cmp;
+    }
+    if (lit == lend and rit == rend)
+        return std::strong_ordering::equal;
+    return lit == lend ? std::strong_ordering::less : std::strong_ordering::greater;
+
 }
 
-inline String operator"" _str(const char* str, size_t)
+inline String operator""_str(const char* str, size_t)
 {
     return String(str);
 }
 
-inline StringView operator"" _sv(const char* str, size_t)
+inline StringView operator""_sv(const char* str, size_t)
 {
     return StringView{str};
 }

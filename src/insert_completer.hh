@@ -1,10 +1,10 @@
 #ifndef insert_completer_hh_INCLUDED
 #define insert_completer_hh_INCLUDED
 
-#include "option_manager.hh"
 #include "option.hh"
 #include "display_buffer.hh"
 #include "vector.hh"
+#include "utils.hh"
 
 #include "optional.hh"
 
@@ -13,6 +13,8 @@ namespace Kakoune
 
 struct SelectionList;
 struct Key;
+class Context;
+class OptionManager;
 class FaceRegistry;
 
 struct InsertCompleterDesc
@@ -25,11 +27,7 @@ struct InsertCompleterDesc
         Line
     };
 
-    bool operator==(const InsertCompleterDesc& other) const
-    { return mode == other.mode and param == other.param; }
-
-    bool operator!=(const InsertCompleterDesc& other) const
-    { return not (*this == other); }
+    bool operator==(const InsertCompleterDesc& other) const = default;
 
     Mode mode;
     Optional<String> param;
@@ -62,7 +60,7 @@ struct InsertCompletion
         DisplayLine menu_entry;
 
         bool operator==(const Candidate& other) const { return completion == other.completion; }
-        bool operator<(const Candidate& other) const { return completion < other.completion; }
+        auto operator<=>(const Candidate& other) const { return completion <=> other.completion; }
     };
     using CandidateList = Vector<Candidate, MemoryDomain::Completion>;
 
@@ -74,7 +72,7 @@ struct InsertCompletion
     bool is_valid() const { return not candidates.empty(); }
 };
 
-class InsertCompleter : public OptionManagerWatcher
+class InsertCompleter : public OptionWatcher
 {
 public:
     InsertCompleter(Context& context);
@@ -82,8 +80,9 @@ public:
     InsertCompleter& operator=(const InsertCompleter&) = delete;
     ~InsertCompleter();
 
-    void select(int index, bool relative, Vector<Key>& keystrokes);
+    void select(int index, bool relative, FunctionRef<void (Key)> record_key);
     void update(bool allow_implicit);
+    void try_accept();
     void reset();
 
     void explicit_file_complete();
@@ -91,6 +90,8 @@ public:
     void explicit_word_all_complete();
     void explicit_line_buffer_complete();
     void explicit_line_all_complete();
+
+    bool has_candidate_selected() const;
 
 private:
     bool setup_ifn();

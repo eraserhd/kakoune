@@ -3,29 +3,30 @@
 
 #include "coord.hh"
 #include "completion.hh"
-#include "display_buffer.hh"
-#include "exception.hh"
-#include "flags.hh"
+#include "range.hh"
 #include "hash_map.hh"
 #include "array_view.hh"
 #include "string.hh"
 #include "utils.hh"
 #include "parameters_parser.hh"
-
-#include <memory>
+#include "unique_ptr.hh"
 
 namespace Kakoune
 {
 
 class Context;
+class DisplayBuffer;
+
+using BufferRange = Range<BufferCoord>;
 
 enum class HighlightPass
 {
-    Wrap = 1 << 0,
-    Move = 1 << 1,
-    Colorize = 1 << 2,
+    Replace = 1 << 0,
+    Wrap = 1 << 1,
+    Move = 1 << 2,
+    Colorize = 1 << 3,
 
-    All = Wrap | Move | Colorize,
+    All = Replace | Wrap | Move | Colorize,
 };
 constexpr bool with_bit_ops(Meta::Type<HighlightPass>) { return true; }
 
@@ -38,16 +39,12 @@ struct Highlighter;
 
 struct DisplaySetup
 {
-    // Window position relative to the buffer origin
-    DisplayCoord window_pos;
-    // Range of lines and columns from the buffer that will get displayed
-    DisplayCoord window_range;
-    // Position of the cursor in the window
-    DisplayCoord cursor_pos;
+    LineCount first_line{};
+    LineCount line_count{};
+    ColumnCount first_column{};
+    ColumnCount widget_columns{};
     // Offset of line and columns that must remain visible around cursor
-    DisplayCoord scroll_offset;
-    // Put full lines in the initial display buffer
-    bool full_lines;
+    DisplayCoord scroll_offset{};
 };
 
 using HighlighterIdList = ConstArrayView<StringView>;
@@ -70,7 +67,7 @@ struct Highlighter
 
     virtual bool has_children() const;
     virtual Highlighter& get_child(StringView path);
-    virtual void add_child(String name, std::unique_ptr<Highlighter>&& hl, bool override = false);
+    virtual void add_child(String name, UniquePtr<Highlighter>&& hl, bool override = false);
     virtual void remove_child(StringView id);
     virtual Completions complete_child(StringView path, ByteCount cursor_pos, bool group) const;
     virtual void fill_unique_ids(Vector<StringView>& unique_ids) const;
@@ -85,7 +82,7 @@ private:
 };
 
 using HighlighterParameters = ConstArrayView<String>;
-using HighlighterFactory = std::unique_ptr<Highlighter> (*)(HighlighterParameters params, Highlighter* parent);
+using HighlighterFactory = UniquePtr<Highlighter> (*)(HighlighterParameters params, Highlighter* parent);
 
 struct HighlighterDesc
 {

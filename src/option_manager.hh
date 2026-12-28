@@ -5,12 +5,13 @@
 #include "exception.hh"
 #include "hash_map.hh"
 #include "option.hh"
+#include "option_types.hh"
 #include "ranges.hh"
-#include "utils.hh"
 #include "vector.hh"
+#include "format.hh"
 #include "string_utils.hh"
+#include "unique_ptr.hh"
 
-#include <memory>
 #include <utility>
 
 namespace Kakoune
@@ -40,7 +41,7 @@ public:
 private:
     String m_name;
     String m_docstring;
-    OptionFlags  m_flags;
+    OptionFlags m_flags;
 };
 
 class Option : public UseMemoryDomain<MemoryDomain::Options>
@@ -77,17 +78,13 @@ protected:
     const OptionDesc& m_desc;
 };
 
-class OptionManagerWatcher
-{
-public:
-    virtual void on_option_changed(const Option& option) = 0;
-};
-
-class OptionManager final : private OptionManagerWatcher
+class OptionManager final : private OptionWatcher
 {
 public:
     OptionManager(OptionManager& parent);
     ~OptionManager();
+
+    void reparent(OptionManager& parent);
 
     Option& operator[] (StringView name);
     const Option& operator[] (StringView name) const;
@@ -108,8 +105,8 @@ public:
         return merge(merge(grand_parent, parent), m_options) | transform(&OptionMap::Item::value);
     }
 
-    void register_watcher(OptionManagerWatcher& watcher) const;
-    void unregister_watcher(OptionManagerWatcher& watcher) const;
+    void register_watcher(OptionWatcher& watcher) const;
+    void unregister_watcher(OptionWatcher& watcher) const;
 
     void on_option_changed(const Option& option) override;
 private:
@@ -118,12 +115,12 @@ private:
     // the only one allowed to construct a root option manager
     friend class Scope;
     friend class OptionsRegistry;
-    using OptionMap = HashMap<StringView, std::unique_ptr<Option>, MemoryDomain::Options>;
+    using OptionMap = HashMap<StringView, UniquePtr<Option>, MemoryDomain::Options>;
 
     OptionMap m_options;
     OptionManager* m_parent;
 
-    mutable Vector<OptionManagerWatcher*, MemoryDomain::Options> m_watchers;
+    mutable Vector<OptionWatcher*, MemoryDomain::Options> m_watchers;
 };
 
 template<typename T>
@@ -265,13 +262,13 @@ public:
                                         : format("[{}] - {}", option_type_name(Meta::Type<T>{}), docstring);
         m_descs.emplace_back(new OptionDesc{name.str(), std::move(doc), flags});
         return *opts.insert({m_descs.back()->name(),
-                             std::make_unique<TypedCheckedOption<T, validator>>(m_global_manager, *m_descs.back(), value)});
+                             make_unique_ptr<TypedCheckedOption<T, validator>>(m_global_manager, *m_descs.back(), value)});
     }
 
     const OptionDesc* option_desc(StringView name) const
     {
         auto it = find_if(m_descs,
-                          [&name](const std::unique_ptr<const OptionDesc>& opt)
+                          [&name](const UniquePtr<const OptionDesc>& opt)
                           { return opt->name() == name; });
         return it != m_descs.end() ? it->get() : nullptr;
     }
@@ -281,11 +278,11 @@ public:
     CandidateList complete_option_name(StringView prefix, ByteCount cursor_pos) const;
 
     void clear_option_trash() { m_option_trash.clear(); }
-    void move_to_trash(std::unique_ptr<Option>&& option) { m_option_trash.push_back(std::move(option)); }
+    void move_to_trash(UniquePtr<Option>&& option) { m_option_trash.push_back(std::move(option)); }
 private:
     OptionManager& m_global_manager;
-    Vector<std::unique_ptr<const OptionDesc>, MemoryDomain::Options> m_descs;
-    Vector<std::unique_ptr<Option>> m_option_trash;
+    Vector<UniquePtr<const OptionDesc>, MemoryDomain::Options> m_descs;
+    Vector<UniquePtr<Option>> m_option_trash;
 };
 
 }

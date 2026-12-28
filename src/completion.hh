@@ -1,7 +1,6 @@
 #ifndef completion_hh_INCLUDED
 #define completion_hh_INCLUDED
 
-#include <functional>
 #include <algorithm>
 
 #include "units.hh"
@@ -13,6 +12,7 @@ namespace Kakoune
 {
 
 class Context;
+class Regex;
 
 using CandidateList = Vector<String, MemoryDomain::Completion>;
 
@@ -43,23 +43,26 @@ struct Completions
         : candidates(std::move(candidates)), start(start), end(end), flags{flags} {}
 };
 
-enum class CompletionFlags
-{
-    None = 0,
-    Fast = 1 << 0,
-    Start = 1 << 2,
-};
-
-constexpr bool with_bit_ops(Meta::Type<CompletionFlags>) { return true; }
-
-inline Completions complete_nothing(const Context&, CompletionFlags,
-                                    StringView, ByteCount cursor_pos)
+inline Completions complete_nothing(const Context&, StringView, ByteCount cursor_pos)
 {
     return {cursor_pos, cursor_pos};
 }
 
-Completions shell_complete(const Context& context, CompletionFlags,
-                           StringView, ByteCount cursor_pos);
+enum class FilenameFlags
+{
+    None = 0,
+    OnlyDirectories = 1 << 0,
+    Expand = 1 << 1
+};
+constexpr bool with_bit_ops(Meta::Type<FilenameFlags>) { return true; }
+
+CandidateList complete_filename(StringView prefix, const Regex& ignore_regex,
+                                ByteCount cursor_pos = -1,
+                                FilenameFlags flags = FilenameFlags::None);
+
+CandidateList complete_command(StringView prefix, ByteCount cursor_pos = -1);
+
+Completions shell_complete(const Context& context, StringView, ByteCount cursor_pos);
 
 inline Completions offset_pos(Completions completion, ByteCount offset)
 {

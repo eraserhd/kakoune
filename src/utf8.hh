@@ -4,9 +4,6 @@
 #include "assert.hh"
 #include "unicode.hh"
 #include "units.hh"
-#include "optional.hh"
-
-#include <cstddef>
 
 namespace Kakoune
 {
@@ -41,21 +38,12 @@ struct Pass
 
 }
 
-// returns the codepoint of the character whose first byte
-// is pointed by it
 template<typename InvalidPolicy = utf8::InvalidPolicy::Pass,
          typename Iterator, typename Sentinel>
-Codepoint read_codepoint(Iterator& it, const Sentinel& end)
+[[gnu::noinline]]
+Codepoint read_codepoint_multibyte(Iterator& it, const Sentinel& end, char byte)
     noexcept(noexcept(InvalidPolicy{}(0)))
 {
-    if (it == end)
-        return InvalidPolicy{}(-1);
-    // According to rfc3629, UTF-8 allows only up to 4 bytes.
-    // (21 bits codepoint)
-    unsigned char byte = read(it);
-    if ((byte & 0x80) == 0) // 0xxxxxxx
-        return byte;
-
     if (it == end)
         return InvalidPolicy{}(byte);
 
@@ -81,6 +69,21 @@ Codepoint read_codepoint(Iterator& it, const Sentinel& end)
         return cp | (read(it) & 0x3F);
     }
     return InvalidPolicy{}(byte);
+}
+
+// returns the codepoint of the character whose first byte
+// is pointed by it
+template<typename InvalidPolicy = utf8::InvalidPolicy::Pass,
+         typename Iterator, typename Sentinel>
+Codepoint read_codepoint(Iterator& it, const Sentinel& end)
+    noexcept(noexcept(InvalidPolicy{}(0)))
+{
+    if (it == end)
+        return InvalidPolicy{}(-1);
+    unsigned char byte = read(it);
+    if ((byte & 0x80) == 0) [[likely]] // 0xxxxxxx
+        return byte;
+    return read_codepoint_multibyte(it, end, byte);
 }
 
 template<typename InvalidPolicy = utf8::InvalidPolicy::Pass,
@@ -259,14 +262,13 @@ Iterator character_start(Iterator it, const Sentinel& begin) noexcept
     return it;
 }
 
-// returns an optional iterator to the first byte of the previous character
-// or no value if it is at begin
-template<typename Iterator, typename Sentinel>
-static Optional<Codepoint> prev_codepoint(Iterator it, const Sentinel& begin) noexcept
+template<typename InvalidPolicy = utf8::InvalidPolicy::Pass,
+         typename Iterator, typename Sentinel>
+Codepoint prev_codepoint(Iterator it, const Sentinel& begin) noexcept
 {
     if (it <= begin)
-        return {};
-    return codepoint(character_start(it -1, begin), it);
+        return InvalidPolicy{}(-1);
+    return codepoint<InvalidPolicy>(character_start(it -1, begin), it);
 }
 
 

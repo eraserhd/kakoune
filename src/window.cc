@@ -1,15 +1,19 @@
 #include "window.hh"
 
 #include "assert.hh"
-#include "clock.hh"
+#include "buffer.hh"
+#include "buffer_utils.hh"
 #include "context.hh"
+#include "client.hh"
 #include "highlighter.hh"
 #include "hook_manager.hh"
 #include "input_handler.hh"
-#include "client.hh"
-#include "buffer_utils.hh"
+#include "face_registry.hh"
+#include "option_manager.hh"
+#include "debug.hh"
 #include "option.hh"
 #include "option_types.hh"
+#include "profile.hh"
 
 #include <algorithm>
 
@@ -40,6 +44,11 @@ Window::Window(Buffer& buffer)
 Window::~Window()
 {
     options().unregister_watcher(*this);
+}
+
+void Window::set_client(Client* client)
+{
+    m_client = client;
 }
 
 void Window::scroll(LineCount offset)
@@ -84,45 +93,32 @@ static uint32_t compute_faces_hash(const FaceRegistry& faces)
 
 Window::Setup Window::build_setup(const Context& context) const
 {
-    Vector<BufferRange, MemoryDomain::Display> selections;
-    for (auto& sel : context.selections())
-        selections.push_back({sel.cursor(), sel.anchor()});
-
-    return { m_position, m_dimensions,
-             context.buffer().timestamp(),
-             compute_faces_hash(context.faces()),
-             context.selections().main_index(),
-             std::move(selections) };
+    return {m_position, m_dimensions,
+            context.buffer().timestamp(),
+            compute_faces_hash(context.faces(false)),
+            context.selections().main_index(),
+            context.selections() | gather<Vector<BasicSelection, MemoryDomain::Display>>()};
 }
 
 bool Window::needs_redraw(const Context& context) const
 {
     auto& selections = context.selections();
-
-    if (m_position != m_last_setup.position or
+    return m_position != m_last_setup.position or
         m_dimensions != m_last_setup.dimensions or
         context.buffer().timestamp() != m_last_setup.timestamp or
         selections.main_index() != m_last_setup.main_selection or
         selections.size() != m_last_setup.selections.size() or
-        compute_faces_hash(context.faces()) != m_last_setup.faces_hash)
-        return true;
-
-    for (int i = 0; i < selections.size(); ++i)
-    {
-        if (selections[i].cursor() != m_last_setup.selections[i].begin or
-            selections[i].anchor() != m_last_setup.selections[i].end)
-            return true;
-    }
-
-    return false;
+        compute_faces_hash(context.faces(false)) != m_last_setup.faces_hash or
+        not std::equal(selections.begin(), selections.end(),
+                       m_last_setup.selections.begin(), m_last_setup.selections.end());
 }
 
 const DisplayBuffer& Window::update_display_buffer(const Context& context)
 {
-    const bool profile = context.options()["debug"].get<DebugFlags>() &
-                        DebugFlags::Profile;
-
-    auto start_time = profile ? Clock::now() : Clock::time_point{};
+    ProfileScope profile{context.options()["debug"].get<DebugFlags>(), [&](std::chrono::microseconds duration) {
+        write_to_debug_buffer(format("window display update for '{}' took {} us",
+                                     buffer().display_name(), (size_t)duration.count()));
+    }, not (buffer().flags() & Buffer::Flags::Debug)};
 
     if (m_display_buffer.timestamp() != -1)
     {
@@ -139,45 +135,62 @@ const DisplayBuffer& Window::update_display_buffer(const Context& context)
     m_display_buffer.set_timestamp(buffer().timestamp());
     lines.clear();
 
-    if (m_dimensions == DisplayCoord{0,0})
+    if (m_dimensions.line == 0 or m_dimensions.column == 0)
         return m_display_buffer;
 
     kak_assert(&buffer() == &context.buffer());
-    const DisplaySetup setup = compute_display_setup(context);
+    DisplaySetup setup = compute_display_setup(context);
 
-    const int tabstop = context.options()["tabstop"].get<int>();
-    for (LineCount line = 0; line < setup.window_range.line; ++line)
+    if (setup.line_count != m_last_display_setup.line_count or
+        setup.widget_columns != m_last_display_setup.widget_columns)
     {
-        LineCount buffer_line = setup.window_pos.line + line;
+        // Technically the window has not resized, but most things that hook WinResize probably want to be notfied anyway
+        m_resize_hook_pending = true;
+    }
+
+    for (LineCount line = 0; line < setup.line_count; ++line)
+    {
+        LineCount buffer_line = setup.first_line + line;
         if (buffer_line >= buffer().line_count())
             break;
-        auto beg_byte = get_byte_to_column(buffer(), tabstop, {buffer_line, setup.window_pos.column});
-        auto end_byte = setup.full_lines ?
-            buffer()[buffer_line].length()
-          : get_byte_to_column(buffer(), tabstop, {buffer_line, setup.window_pos.column + setup.window_range.column});
-
-        // The display buffer always has at least one buffer atom, which might be empty if
-        // beg_byte == end_byte
-        lines.emplace_back(AtomList{ {buffer(), {buffer_line, beg_byte}, {buffer_line, end_byte}} });
+        lines.emplace_back(AtomList{{buffer(), {buffer_line, {buffer_line, buffer()[buffer_line].length()}}}});
     }
 
     m_display_buffer.compute_range();
     const BufferRange range{{0,0}, buffer().end_coord()};
-    for (auto pass : { HighlightPass::Wrap, HighlightPass::Move, HighlightPass::Colorize })
+    for (auto pass : {HighlightPass::Replace, HighlightPass::Wrap, HighlightPass::Move})
         m_builtin_highlighters.highlight({context, setup, pass, {}}, m_display_buffer, range);
+
+    if (context.ensure_cursor_visible)
+    {
+        auto cursor_pos = display_coord(context.selections().main().cursor());
+        kak_assert(cursor_pos);
+
+        if (auto line_overflow = cursor_pos->line - m_dimensions.line + setup.scroll_offset.line + 1; line_overflow > 0)
+        {
+            lines.erase(lines.begin(), lines.begin() + (size_t)line_overflow);
+            setup.first_line = lines.begin()->range().begin.line;
+        }
+
+        auto max_first_column = cursor_pos->column - (setup.widget_columns + setup.scroll_offset.column);
+        setup.first_column = std::max(0_col, std::min(setup.first_column, max_first_column));
+
+        auto min_first_column = cursor_pos->column - (m_dimensions.column - setup.scroll_offset.column) + 1;
+        setup.first_column = std::max(setup.first_column, min_first_column);
+    }
+
+    for (auto& line : m_display_buffer.lines())
+        line.trim_from(setup.widget_columns, setup.first_column, m_dimensions.column);
+    if (m_display_buffer.lines().size() > m_dimensions.line)
+        m_display_buffer.lines().resize((size_t)m_dimensions.line);
+
+    m_builtin_highlighters.highlight({context, setup, HighlightPass::Colorize, {}}, m_display_buffer, range);
 
     m_display_buffer.optimize();
 
-    set_position(setup.window_pos);
+    set_position({setup.first_line, setup.first_column});
     m_last_setup = build_setup(context);
-
-    if (profile and not (buffer().flags() & Buffer::Flags::Debug))
-    {
-        using namespace std::chrono;
-        auto duration = duration_cast<microseconds>(Clock::now() - start_time);
-        write_to_debug_buffer(format("window display update for '{}' took {} us",
-                                     buffer().display_name(), (size_t)duration.count()));
-    }
+    m_last_display_setup = setup;
 
     return m_display_buffer;
 }
@@ -209,58 +222,31 @@ void Window::run_resize_hook_ifn()
 
 static void check_display_setup(const DisplaySetup& setup, const Window& window)
 {
-    kak_assert(setup.window_pos.line >= 0 and setup.window_pos.line < window.buffer().line_count());
-    kak_assert(setup.window_pos.column >= 0);
-    kak_assert(setup.window_range.column >= 0);
-    kak_assert(setup.window_range.line >= 0);
+    kak_assert(setup.first_line >= 0 and setup.first_line < window.buffer().line_count());
+    kak_assert(setup.first_column >= 0);
+    kak_assert(setup.line_count >= 0);
 }
 
 DisplaySetup Window::compute_display_setup(const Context& context) const
 {
-    auto win_pos = m_position;
-
     DisplayCoord offset = options()["scrolloff"].get<DisplayCoord>();
     offset.line = std::min(offset.line, (m_dimensions.line + 1) / 2);
     offset.column = std::min(offset.column, (m_dimensions.column + 1) / 2);
-
-    const int tabstop = context.options()["tabstop"].get<int>();
     const auto& cursor = context.selections().main().cursor();
+    DisplaySetup setup{m_position.line, m_dimensions.line, m_position.column, 0_col, offset};
+    if (context.ensure_cursor_visible and
+        cursor.line - offset.line < setup.first_line)
+        setup.first_line = clamp(cursor.line - offset.line, 0_line, buffer().line_count()-1);
 
-    // Ensure cursor line is visible
-    if (cursor.line - offset.line < win_pos.line)
-        win_pos.line = std::max(0_line, cursor.line - offset.line);
-    if (cursor.line + offset.line >= win_pos.line + m_dimensions.line)
-        win_pos.line = std::min(buffer().line_count()-1, cursor.line + offset.line - m_dimensions.line + 1);
-
-    DisplaySetup setup{
-        win_pos,
-        m_dimensions,
-        {cursor.line - win_pos.line,
-         get_column(buffer(), tabstop, cursor) - win_pos.column},
-        offset,
-        false
-    };
-    for (auto pass : { HighlightPass::Move, HighlightPass::Wrap })
+    for (auto pass : {HighlightPass::Move, HighlightPass::Wrap, HighlightPass::Replace})
         m_builtin_highlighters.compute_display_setup({context, setup, pass, {}}, setup);
-    check_display_setup(setup, *this);
 
-    // now ensure the cursor column is visible
-    {
-        auto underflow = std::max(-setup.window_pos.column,
-                                  setup.cursor_pos.column - setup.scroll_offset.column);
-        if (underflow < 0)
-        {
-            setup.window_pos.column += underflow;
-            setup.cursor_pos.column -= underflow;
-        }
-        auto overflow = setup.cursor_pos.column + setup.scroll_offset.column - setup.window_range.column + 1;
-        if (overflow > 0)
-        {
-            setup.window_pos.column += overflow;
-            setup.cursor_pos.column -= overflow;
-        }
-        check_display_setup(setup, *this);
-    }
+    if (context.ensure_cursor_visible and
+        cursor.line + offset.line >= setup.first_line + setup.line_count)
+        setup.first_line = std::min(cursor.line + offset.line - setup.line_count + 1, buffer().line_count()-1);
+
+    setup.first_line = std::min(setup.first_line, buffer().line_count()-1);
+    check_display_setup(setup, *this);
 
     return setup;
 }
@@ -309,7 +295,7 @@ BufferCoord find_buffer_coord(const DisplayLine& line, const Buffer& buffer,
 }
 }
 
-Optional<DisplayCoord> Window::display_position(BufferCoord coord) const
+Optional<DisplayCoord> Window::display_coord(BufferCoord coord) const
 {
     if (m_display_buffer.timestamp() != buffer().timestamp())
         return {};
@@ -325,15 +311,15 @@ Optional<DisplayCoord> Window::display_position(BufferCoord coord) const
     return {};
 }
 
-BufferCoord Window::buffer_coord(DisplayCoord coord) const
+Optional<BufferCoord> Window::buffer_coord(DisplayCoord coord) const
 {
     if (m_display_buffer.timestamp() != buffer().timestamp() or
         m_display_buffer.lines().empty())
-        return {0, 0};
-    if (coord <= 0_line)
-        coord = {0,0};
+        return {};
+    if (coord < 0_line)
+        return {};
     if ((size_t)coord.line >= m_display_buffer.lines().size())
-        coord = DisplayCoord{(int)m_display_buffer.lines().size()-1, INT_MAX};
+        return {};
 
     return find_buffer_coord(m_display_buffer.lines()[(int)coord.line],
                              buffer(), coord.column);
@@ -347,8 +333,6 @@ void Window::clear_display_buffer()
 void Window::on_option_changed(const Option& option)
 {
     run_hook_in_own_context(Hook::WinSetOption, format("{}={}", option.name(), option.get_desc_string()));
-    // a highlighter might depend on the option, so we need to redraw
-    force_redraw();
 }
 
 

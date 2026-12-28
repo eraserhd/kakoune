@@ -4,7 +4,8 @@
 #include "buffer.hh"
 #include "client_manager.hh"
 #include "exception.hh"
-#include "file.hh"
+#include "format.hh"
+#include "buffer_utils.hh"
 #include "ranges.hh"
 #include "string.hh"
 
@@ -24,17 +25,12 @@ BufferManager::~BufferManager()
         ClientManager::instance().clear(true);
 }
 
-Buffer* BufferManager::create_buffer(String name, Buffer::Flags flags, BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FsStatus fs_status)
+Buffer* BufferManager::create_buffer(String name, Buffer::Flags flags, BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol, FsStatus fs_status)
 {
-    auto path = real_path(parse_filename(name));
-    for (auto& buf : m_buffers)
-    {
-        if (buf->name() == name or
-            (buf->flags() & Buffer::Flags::File and buf->name() == path))
-            throw runtime_error{"buffer name is already in use"};
-    }
+    if (get_buffer_ifp(name) != nullptr)
+        throw runtime_error{"buffer name is already in use"};
 
-    m_buffers.push_back(std::make_unique<Buffer>(std::move(name), flags, lines, bom, eolformat, fs_status));
+    m_buffers.push_back(make_unique_ptr<Buffer>(std::move(name), flags, std::move(lines), bom, eolformat, finaleol, fs_status));
     auto* buffer = m_buffers.back().get();
     buffer->on_registered();
 
@@ -46,6 +42,9 @@ Buffer* BufferManager::create_buffer(String name, Buffer::Flags flags, BufferLin
 
 void BufferManager::delete_buffer(Buffer& buffer)
 {
+    if (buffer.flags() & Buffer::Flags::Locked)
+        throw runtime_error{"Trying to delete a locked buffer"};
+
     auto it = find_if(m_buffers, [&](auto& p) { return p.get() == &buffer; });
     if (it == m_buffers.end()) // we might be trying to recursively delete this buffer
         return;
@@ -61,11 +60,11 @@ void BufferManager::delete_buffer(Buffer& buffer)
 
 Buffer* BufferManager::get_buffer_ifp(StringView name)
 {
-    auto path = real_path(parse_filename(name));
+    auto filename = real_path(parse_filename(name));
     for (auto& buf : m_buffers)
     {
         if (buf->name() == name or
-            (buf->flags() & Buffer::Flags::File and buf->name() == path))
+            (buf->flags() & Buffer::Flags::File and buf->filename() == filename))
             return buf.get();
     }
     return nullptr;
@@ -79,13 +78,29 @@ Buffer& BufferManager::get_buffer(StringView name)
     return *res;
 }
 
+Buffer* BufferManager::get_buffer_matching_ifp(const FunctionRef<bool (Buffer&)>& filter)
+{
+    for (auto& buf : m_buffers | reverse())
+    {
+        if (filter(*buf))
+            return buf.get();
+    }
+    return nullptr;
+}
+
+Buffer& BufferManager::get_buffer_matching(const FunctionRef<bool (Buffer&)>& filter)
+{
+    Buffer* res = get_buffer_matching_ifp(filter);
+    if (not res)
+        throw runtime_error{format("no buffer found")};
+    return *res;
+}
+
 Buffer& BufferManager::get_first_buffer()
 {
     if (all_of(m_buffers, [](auto& b) { return (b->flags() & Buffer::Flags::Debug); }))
-        create_buffer("*scratch*", Buffer::Flags::None,
-                      {StringData::create({"*** this is a *scratch* buffer which won't be automatically saved ***\n"}),
-                       StringData::create({"*** use it for notes or open a file buffer with the :edit command ***\n"})},
-                      ByteOrderMark::None, EolFormat::Lf, {InvalidTime, {}, {}});
+        create_buffer("*scratch*", Buffer::Flags::None, {StringData::create("\n")},
+                      ByteOrderMark::None, EolFormat::Lf, FinalEol::Present, {InvalidTime, {}, {}});
 
     return *m_buffers.back();
 }
@@ -105,12 +120,13 @@ void BufferManager::clear_buffer_trash()
     m_buffer_trash.clear();
 }
 
-void BufferManager::arrange_buffers(ConstArrayView<String> first_ones)
+void BufferManager::arrange_buffers(ConstArrayView<String> buffers, bool to_back)
 {
     Vector<size_t> indices;
-    for (const auto& name : first_ones)
+    for (const auto& name : buffers)
     {
-        auto it = find_if(m_buffers, [&](auto& buf) { return buf->name() == name or buf->display_name() == name; });
+        auto filename = real_path(parse_filename(name));
+        auto it = find_if(m_buffers, [&](auto& buf) { return buf->display_name() == name or (buf->flags() & Buffer::Flags::File and buf->filename() == filename); });
         if (it == m_buffers.end())
             throw runtime_error{format("no such buffer '{}'", name)};
         size_t index = it - m_buffers.begin();
@@ -127,7 +143,17 @@ void BufferManager::arrange_buffers(ConstArrayView<String> first_ones)
         if (buf)
             res.push_back(std::move(buf));
     }
+    if (to_back)
+        std::rotate(res.begin(), res.begin() + indices.size(), res.end());
+
     m_buffers = std::move(res);
+}
+
+void BufferManager::make_latest(Buffer& buffer)
+{
+    auto it = find(m_buffers, &buffer);
+    kak_assert(it != m_buffers.end());
+    std::rotate(it, it+1, m_buffers.end());
 }
 
 }

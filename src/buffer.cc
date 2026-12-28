@@ -3,6 +3,8 @@
 #include "assert.hh"
 #include "buffer_manager.hh"
 #include "buffer_utils.hh"
+#include "hook_manager.hh"
+#include "option_manager.hh"
 #include "client.hh"
 #include "context.hh"
 #include "diff.hh"
@@ -25,11 +27,11 @@ Buffer::HistoryNode::HistoryNode(HistoryId parent)
 {}
 
 Buffer::Buffer(String name, Flags flags, BufferLines lines,
-               ByteOrderMark bom, EolFormat eolformat,
+               ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol,
                FsStatus fs_status)
     : Scope{GlobalScope::instance()},
-      m_name{(flags & Flags::File) ? real_path(parse_filename(name)) : std::move(name)},
-      m_display_name{(flags & Flags::File) ? compact_path(m_name) : m_name},
+      m_filename{(flags & Flags::File) ? real_path(parse_filename(name)) : String{}},
+      m_display_name{(flags & Flags::File) ? compact_path(m_filename) : std::move(name)},
       m_flags{flags | Flags::NoUndo},
       m_history{{HistoryId::Invalid}},
       m_history_id{HistoryId::First},
@@ -46,7 +48,9 @@ Buffer::Buffer(String name, Flags flags, BufferLines lines,
     m_changes.push_back({ Change::Insert, {0,0}, line_count() });
 
     options().get_local_option("eolformat").set(eolformat);
+    options().get_local_option("finaleol").set(finaleol);
     options().get_local_option("BOM").set(bom);
+    options().get_local_option("readonly").set((bool)(flags & Flags::ReadOnly));
 
     // now we may begin to record undo data
     if (not (flags & Flags::NoUndo))
@@ -69,21 +73,24 @@ void Buffer::on_registered()
         return;
     }
 
-    run_hook_in_own_context(Hook::BufCreate, m_name);
+    m_flags |= Flags::NoBufSetOption;
+
+    run_hook_in_own_context(Hook::BufCreate, (m_flags & Flags::File) ? m_filename : m_display_name);
 
     if (m_flags & Flags::File)
     {
         if (m_flags & Buffer::Flags::New)
-            run_hook_in_own_context(Hook::BufNewFile, m_name);
+            run_hook_in_own_context(Hook::BufNewFile, (m_flags & Flags::File) ? m_filename : m_display_name);
         else
         {
             kak_assert(m_fs_status.timestamp != InvalidTime);
-            run_hook_in_own_context(Hook::BufOpenFile, m_name);
+            run_hook_in_own_context(Hook::BufOpenFile, (m_flags & Flags::File) ? m_filename : m_display_name);
         }
     }
+    m_flags &= ~Flags::NoBufSetOption;
 
     for (auto& option : options().flatten_options()
-                      | transform(&std::unique_ptr<Option>::get)
+                      | transform(&UniquePtr<Option>::get)
                       | gather<Vector<Option*>>())
         on_option_changed(*option);
 }
@@ -94,7 +101,7 @@ void Buffer::on_unregistered()
         return;
 
     options().unregister_watcher(*this);
-    run_hook_in_own_context(Hook::BufClose, m_name);
+    run_hook_in_own_context(Hook::BufClose, (m_flags & Flags::File) ? m_filename : m_display_name);
 }
 
 Buffer::~Buffer()
@@ -109,9 +116,9 @@ bool Buffer::set_name(String name)
     {
         if (m_flags & Flags::File)
         {
-            m_name = real_path(name);
-            m_display_name = compact_path(m_name);
-            if (m_flags & Buffer::Flags::File and not file_exists(m_name))
+            m_filename = real_path(name);
+            m_display_name = compact_path(m_filename);
+            if (m_flags & Buffer::Flags::File and not file_exists(m_filename))
             {
                 m_flags |= Buffer::Flags::New;
                 m_last_save_history_id = HistoryId::Invalid;
@@ -119,8 +126,8 @@ bool Buffer::set_name(String name)
         }
         else
         {
-            m_name = std::move(name);
-            m_display_name = m_name;
+            m_filename = String{};
+            m_display_name = std::move(name);
         }
         return true;
     }
@@ -136,7 +143,7 @@ void Buffer::throw_if_read_only() const
 void Buffer::update_display_name()
 {
     if (m_flags & Flags::File)
-        m_display_name = compact_path(m_name);
+        m_display_name = compact_path(m_filename);
 }
 
 BufferIterator Buffer::iterator_at(BufferCoord coord) const
@@ -155,18 +162,20 @@ BufferCoord Buffer::clamp(BufferCoord coord) const
     return coord;
 }
 
-BufferCoord Buffer::offset_coord(BufferCoord coord, CharCount offset, ColumnCount, bool) const
+BufferCoord Buffer::offset_coord(BufferCoord coord, CharCount offset, ColumnCount) const
 {
     return utf8::advance(iterator_at(coord), offset < 0 ? begin() : end()-1, offset).coord();
 }
 
-BufferCoordAndTarget Buffer::offset_coord(BufferCoordAndTarget coord, LineCount offset, ColumnCount tabstop, bool avoid_eol) const
+BufferCoordAndTarget Buffer::offset_coord(BufferCoordAndTarget coord, LineCount offset, ColumnCount tabstop) const
 {
     const auto column = coord.target == -1 ? get_column(*this, tabstop, coord) : coord.target;
+    const bool avoid_eol = coord.target < max_column;
     const auto line = Kakoune::clamp(coord.line + offset, 0_line, line_count()-1);
-    const auto max_column = get_column(*this, tabstop, {line, m_lines[line].length()-1});
+    const auto max_byte = m_lines[line].length()-1;
+    const auto max_column = get_column(*this, tabstop, {line, max_byte});
     const auto final_column = std::max(0_col, std::min(column, max_column - (avoid_eol ? 1 : 0)));
-    return {line, get_byte_to_column(*this, tabstop, {line, final_column}), column};
+    return {line, std::min(max_byte, get_byte_to_column(*this, tabstop, {line, final_column})), column};
 }
 
 String Buffer::string(BufferCoord begin, BufferCoord end) const
@@ -191,7 +200,7 @@ Buffer::Modification Buffer::Modification::inverse() const
     return {type == Insert ? Erase : Insert, coord, content};
 }
 
-void Buffer::reload(BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FsStatus fs_status)
+void Buffer::reload(BufferLines lines, ByteOrderMark bom, EolFormat eolformat, FinalEol finaleol, FsStatus fs_status)
 {
     const bool record_undo = not (m_flags & Flags::NoUndo);
 
@@ -218,47 +227,62 @@ void Buffer::reload(BufferLines lines, ByteOrderMark bom, EolFormat eolformat, F
                       [](const StringDataPtr& lhs, const StringDataPtr& rhs)
                       { return lhs->strview() == rhs->strview(); });
 
-        auto it = m_lines.begin();
+        auto read_it = m_lines.begin();
+        auto write_it = m_lines.begin();
         auto new_it = lines.begin();
-        for (auto& d : diff)
+        for (auto [op, len] : diff)
         {
-            if (d.op == DiffOp::Keep)
+            kak_assert(read_it >= write_it);
+            if (op == DiffOp::Keep)
             {
-                it += d.len;
-                new_it += d.len;
+                if (read_it != write_it)
+                    std::move(read_it, read_it + len, write_it);
+                write_it += len;
+                read_it += len;
+                new_it += len;
             }
-            else if (d.op == DiffOp::Add)
+            else if (op == DiffOp::Add)
             {
-                const LineCount cur_line = (int)(it - m_lines.begin());
-
-                for (LineCount line = 0; line < d.len; ++line)
+                const LineCount cur_line = (int)(write_it - m_lines.begin());
+                for (LineCount line = 0; line < len; ++line)
                     m_current_undo_group.push_back({Modification::Insert, cur_line + line, *(new_it + (int)line)});
+                m_changes.push_back({Change::Insert, cur_line, cur_line + len});
 
-                m_changes.push_back({Change::Insert, cur_line, cur_line + d.len});
-                m_lines.insert(it, new_it, new_it + d.len);
-                it = m_lines.begin() + (int)(cur_line + d.len);
-                new_it += d.len;
+                if (read_it != write_it)
+                {
+                    auto count = std::min(len, static_cast<int>(read_it - write_it));
+                    write_it = std::copy(new_it, new_it + count, write_it);
+                    new_it += count;
+                    if (len == count)
+                        continue;
+                    len -= count;
+                }
+
+                auto read_pos = read_it - m_lines.begin();
+                write_it = m_lines.insert(write_it, new_it, new_it + len) + len;
+                read_it = m_lines.begin() + read_pos + len;
+                new_it += len;
             }
-            else if (d.op == DiffOp::Remove)
+            else if (op == DiffOp::Remove)
             {
-                const LineCount cur_line = (int)(it - m_lines.begin());
-
-                for (LineCount line = d.len-1; line >= 0; --line)
+                const LineCount cur_line = (int)(write_it - m_lines.begin());
+                for (LineCount line = len-1; line >= 0; --line)
                     m_current_undo_group.push_back({
                         Modification::Erase, cur_line + line,
-                        m_lines.get_storage(cur_line + line)});
+                        *(read_it + (size_t)line)});
 
-                it = m_lines.erase(it, it + d.len);
-                m_changes.push_back({ Change::Erase, cur_line, cur_line + d.len });
+                read_it += len;
+                m_changes.push_back({ Change::Erase, cur_line, cur_line + len });
             }
         }
+        m_lines.erase(write_it, m_lines.end());
     }
 
     commit_undo_group();
 
     options().get_local_option("eolformat").set(eolformat);
+    options().get_local_option("finaleol").set(finaleol);
     options().get_local_option("BOM").set(bom);
-
 
     m_last_save_history_id = m_history_id;
     m_fs_status = fs_status;
@@ -304,10 +328,9 @@ bool Buffer::redo(size_t count)
 {
     throw_if_read_only();
 
-    if (current_history_node().redo_child == HistoryId::Invalid)
+    if (current_history_node().redo_child == HistoryId::Invalid or
+        not m_current_undo_group.empty())
         return false;
-
-    kak_assert(m_current_undo_group.empty());
 
     while (count-- != 0 and current_history_node().redo_child != HistoryId::Invalid)
     {
@@ -414,14 +437,14 @@ BufferRange Buffer::do_insert(BufferCoord pos, StringView content)
         if (content[i] == '\n')
         {
             StringView line = content.substr(start, i + 1 - start);
-            new_lines.push_back(StringData::create(start == 0 ? prefix + line : line));
+            new_lines.push_back(start == 0 ? StringData::create(prefix, line) : StringData::create(line));
             start = i + 1;
         }
     }
     if (start == 0)
-        new_lines.push_back(StringData::create({prefix, content, suffix}));
+        new_lines.push_back(StringData::create(prefix, content, suffix));
     else if (start != content.length() or not suffix.empty())
-        new_lines.push_back(StringData::create({content.substr(start), suffix}));
+        new_lines.push_back(StringData::create(content.substr(start), suffix));
 
     auto line_it = m_lines.begin() + (int)pos.line;
     auto new_lines_it = new_lines.begin();
@@ -450,22 +473,14 @@ BufferCoord Buffer::do_erase(BufferCoord begin, BufferCoord end)
     StringView prefix = m_lines[begin.line].substr(0, begin.column);
     StringView suffix = end.line == line_count() ? StringView{} : m_lines[end.line].substr(end.column);
 
-    BufferCoord next;
-    if (not prefix.empty() or not suffix.empty())
-    {
-        auto new_line = StringData::create({prefix, suffix});
-        m_lines.erase(m_lines.begin() + (int)begin.line, m_lines.begin() + (int)end.line);
-        m_lines.get_storage(begin.line) = std::move(new_line);
-        next = begin;
-    }
-    else
-    {
-        m_lines.erase(m_lines.begin() + (int)begin.line, m_lines.begin() + (int)end.line);
-        next = begin.line;
-    }
+    auto new_line = (not prefix.empty() or not suffix.empty()) ? StringData::create(prefix, suffix) : StringDataPtr{};
+    m_lines.erase(m_lines.begin() + (int)begin.line, m_lines.begin() + (int)end.line);
 
     m_changes.push_back({ Change::Erase, begin, end });
-    return next;
+    if (new_line)
+        m_lines.get_storage(begin.line) = std::move(new_line);
+
+    return begin;
 }
 
 void Buffer::apply_modification(const Modification& modification)
@@ -505,11 +520,8 @@ BufferRange Buffer::insert(BufferCoord pos, StringView content)
     else
         real_content = intern(content);
 
-    // for undo and redo purpose it is better to use one past last line rather
-    // than one past last char coord.
-    auto coord = is_end(pos) ? line_count() : pos;
     if (not (m_flags & Flags::NoUndo))
-        m_current_undo_group.push_back({Modification::Insert, coord, real_content});
+        m_current_undo_group.push_back({Modification::Insert, pos, real_content});
     return do_insert(pos, real_content->strview());
 }
 
@@ -565,17 +577,17 @@ void Buffer::notify_saved(FsStatus status)
     m_fs_status = status;
 }
 
-BufferCoord Buffer::advance(BufferCoord coord, ByteCount count) const
+BufferCoord Buffer::advance(ArrayView<const StringDataPtr> lines, BufferCoord coord, ByteCount count)
 {
     if (count > 0)
     {
         auto line = coord.line;
         count += coord.column;
-        while (count >= m_lines[line].length())
+        while (count >= lines[(size_t)line]->length)
         {
-            count -= m_lines[line++].length();
-            if (line == line_count())
-                return end_coord();
+            count -= lines[(size_t)line++]->length;
+            if ((size_t)line == lines.size())
+                return line;
         }
         return { line, count };
     }
@@ -585,9 +597,9 @@ BufferCoord Buffer::advance(BufferCoord coord, ByteCount count) const
         count += coord.column;
         while (count < 0)
         {
-            count += m_lines[--line].length();
-            if (line < 0)
+            if (--line < 0)
                 return {0, 0};
+            count += lines[(size_t)line]->length;
         }
         return { line, count };
     }
@@ -614,7 +626,7 @@ BufferCoord Buffer::char_prev(BufferCoord coord) const
         return { coord.line - 1, m_lines[coord.line - 1].length() - 1 };
 
     auto line = m_lines[coord.line];
-    auto column = (int)(utf8::character_start(line.begin() + (int)coord.column - 1, line.begin()) - line.begin());
+    auto column = (int)(utf8::character_start(line.begin() + coord.column - 1, line.begin()) - line.begin());
     return { coord.line, column };
 }
 
@@ -632,6 +644,9 @@ const FsStatus& Buffer::fs_status() const
 
 void Buffer::on_option_changed(const Option& option)
 {
+    if (m_flags & Flags::NoBufSetOption)
+        return;
+
     if (option.name() == "readonly")
     {
         if (option.get<bool>())
@@ -673,7 +688,7 @@ String Buffer::debug_description() const
 
     return format("{}\nFlags: {}{}{}{}{}{}{}{}\nUsed mem: content={} additional={}\n",
                   display_name(),
-                  (m_flags & Flags::File) ? "File (" + name() + ") " : "",
+                  (m_flags & Flags::File) ? "File (" + filename() + ") " : "",
                   (m_flags & Flags::New) ? "New " : "",
                   (m_flags & Flags::Fifo) ? "Fifo " : "",
                   (m_flags & Flags::NoUndo) ? "NoUndo " : "",
@@ -686,7 +701,7 @@ String Buffer::debug_description() const
 
 UnitTest test_buffer{[]()
 {
-    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create({lines})...}; };
+    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create(lines)...}; };
 
     Buffer empty_buffer("empty", Buffer::Flags::None, make_lines("\n"));
 
@@ -733,7 +748,7 @@ UnitTest test_buffer{[]()
 
 UnitTest test_undo{[]()
 {
-    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create({lines})...}; };
+    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create(lines)...}; };
 
     Buffer buffer("test", Buffer::Flags::None, make_lines("allo ?\n", "mais que fais la police\n", " hein ?\n", " youpi\n"));
     auto pos = buffer.end_coord();

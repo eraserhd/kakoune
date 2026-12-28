@@ -1,21 +1,26 @@
 #include "assert.hh"
 #include "backtrace.hh"
 #include "buffer.hh"
-#include "buffer_manager.hh"
 #include "buffer_utils.hh"
+#include "buffer_manager.hh"
 #include "client_manager.hh"
 #include "command_manager.hh"
 #include "commands.hh"
 #include "context.hh"
+#include "debug.hh"
 #include "event_manager.hh"
 #include "face_registry.hh"
 #include "file.hh"
+#include "hook_manager.hh"
 #include "highlighters.hh"
 #include "insert_completer.hh"
 #include "json_ui.hh"
+#include "keymap_manager.hh"
 #include "terminal_ui.hh"
+#include "option_manager.hh"
 #include "option_types.hh"
 #include "parameters_parser.hh"
+#include "profile.hh"
 #include "ranges.hh"
 #include "regex.hh"
 #include "register_manager.hh"
@@ -26,7 +31,6 @@
 #include "string.hh"
 #include "unit_tests.hh"
 #include "window.hh"
-#include "clock.hh"
 
 #include <fcntl.h>
 #include <locale.h>
@@ -40,120 +44,67 @@ namespace Kakoune
 
 extern const char* version;
 
+namespace
+{
+
 struct {
     unsigned int version;
     StringView notes;
 } constexpr version_notes[] = { {
-        20211107,
-        "» colored and curly underlines support (undocumented in 20210828)\n"
+        0,
+        "» local scope for command line evaluation\n"
     }, {
-        20211028,
-        "» {+b}g{} and {+b}v{} do not auto-convert to lowercase anymore\n"
+        20260521,
+        "» support the {+b}\\N{} escape sequence in regex (matches {+b}[^\\n]{})\n"
+        "» count and register forwarding to user modes\n"
+        "» back switch added for the arrange-buffers command\n"
     }, {
-        20210828,
-        "» {+u}write <filename>{} will refuse to overwrite without {+u}-force{}\n"
-        "» {+u}$kak_command_fifo{} support\n"
-        "» {+u}set-option -remove{} support\n"
-        "» prompts auto select {+i}menu{} completions on space\n"
-        "» explicit completion support ({+b}<c-x>...{}) in prompts\n"
-        "» {+u}write -atomic{} was replaced with {+u}write -method <method>{}\n"
+        20260412,
+        "» {+u}finaleol{} option to preserve files with no final end-of-line\n"
+        "» {+b}%val\\{buffile}{} is now empty for scratch buffers\n"
+        "» {+b}FocusIn{}/{+b}FocusOut{} events on suspend\n"
+        "» {+u}number-lines -full-relative{} switch to keep a smaller line number gutter\n"
+        "» {+b}<a-I>{} and {+b}<a-A>{} to select nested text objects\n"
+        "» {+b}kak -C <session>{} to connect-or-create a session\n"
     }, {
-        20200901,
-        "» daemon mode does not fork anymore\n"
-    }, {
-        20200804,
-        "» {+u}User{} hook support\n"
-        "» Removed {+i}bold{} and {+i}italic{} faces from colorschemes\n"
-        "» Read from stdin support for clients\n"
-        "» {+u}rgba:RRGGBBAA{} faces and alpha blending\n"
-    }, {
-        20200116,
-        "» {+u}InsertCompletionHide{} parameter is now the list of inserted ranges\n"
-    }, {
-        20191210,
-        "» {+u}ModeChange{} parameter has changed to contain push/pop\n"
-        "» {+ui}Mode{+u}Begin{}/{+ui}Mode{+u}End{} hooks were removed\n"
-    }, {
-        20190701,
-        "» {+u}%file\\{<filename>}{} expansions to read files\n"
-        "» {+u}echo -to-file <filename>{} to write to file\n"
-        "» completions option have an on select command instead of "
-        "a docstring\n"
-        "» Function key syntax do not accept lower case f anymore\n"
-        "» shell quoting of list options is now opt-in with "
-        "{+u}$kak_quoted_...{}\n"
-    }, {
-        20190120,
-        "» named capture groups in regex\n"
-        "» auto_complete option renamed to autocomplete\n"
-    }, {
-        20181027,
-        "» {+u}define-commands{} {+i}-shell-completion{} and {+i}-shell-candidates{} "
-        "has been renamed\n"
-        "» exclusive face attributes is replaced with final "
-        "(fg/bg/attr)\n"
-        "» {+b}<a-M>{} (merge consecutive) moved to {+b}<a-_>{} to make {+b}<a-M>{} "
-        "backward {+b}<a-m>{}\n"
-        "» {+u}remove-hooks{} now takes a regex parameter\n"
-    }, {
-        20180904,
-        "» Big breaking refactoring of various Kakoune features, "
-        "configuration might need to be updated see `:doc changelog` "
-        "for details\n"
-        "» {+u}define-command{} {+i}-allow-override{} switch has been renamed "
-        "{+i}-override{}\n"
-    }, {
-        20180413,
-        "» {+u}ModeChange{} hook has been introduced and is expected "
-        "to replace the various {+ui}Mode{+u}Begin{}/{+ui}Mode{+u}End{} hooks, "
-        "consider those deprecated.\n"
-        "» {+b}*{} Does not strip whitespaces anymore, use built-in "
-        "{+b}_{} to strip them\n"
-        "» {+b}l{} on eol will go to next line, {+b}h{} on first char will "
-        "go to previous\n"
-        "» selections merging behaviour is now a bit more complex "
-        "again\n"
-        "» {+b}x{} will only jump to next line if full line is already "
-        "selected\n"
-        "» {+i}WORD{} text object moved to {+b}<a-w>{} instead of {+b}W{} for "
-        "consistency\n"
-        "» rotate main selection moved to {+b}){}, rotate content to {+b}<a-)>{}, "
-        "{+b}({} for backward\n"
-        "» faces are now scoped, {+u}set-face{} command takes an additional "
-        "scope parameter\n"
-        "» {+b}<backtab>{} key is gone, use {+b}<s-tab>{} instead\n"
-} };
+        20250603,
+        "» kak_* appearing in shell arguments will be added to the environment\n"
+        "» {+U}double underline{} support\n"
+        "» {+u}git apply{} can stage/revert selected changes to current buffer\n"
+        "» {+u}exec/eval -client{} accepts '*' and comma separated list\n"
+    }
+};
+
+static_assert(sizeof(version_notes) / sizeof(version_notes[0]) <= 4 - (version_notes[0].version != 0 ? 1 : 0),
+              "Maximum 3 versions should be displayed in version notes, not including the development version");
 
 void show_startup_info(Client* local_client, int last_version)
 {
-    const Face version_face{Color::Default, Color::Default, Attribute::Bold};
+    const Face version_face{.attributes=Attribute::Bold};
     DisplayLineList info;
-    for (auto note : version_notes)
+    for (auto [version, notes] : version_notes)
     {
-        if (note.version and note.version <= last_version)
+        if (version and version <= last_version)
             continue;
 
-        if (not note.version)
+        if (not version)
             info.push_back({"• Development version", version_face});
         else
         {
-            const auto year = note.version / 10000;
-            const auto month = (note.version / 100) % 100;
-            const auto day = note.version % 100;
-            info.push_back({format("• Kakoune v{}.{}{}.{}{}",
-                                   year, month < 10 ? "0" : "", month, day < 10 ? "0" : "", day),
-                            version_face});
+            const auto year = version / 10000;
+            const auto month = (version / 100) % 100;
+            const auto day = version % 100;
+            info.push_back({format("• Kakoune v{}.{:02}.{:02}", year, month, day), version_face});
         }
 
-        for (auto&& line : note.notes | split<StringView>('\n'))
+        for (auto&& line : notes | split<StringView>('\n'))
             info.push_back(parse_display_line(line, GlobalScope::instance().faces()));
     }
     if (not info.empty())
-    {
-        info.push_back({"See the `:doc options startup-info` to control this message",
-                        Face{Color::Default, Color::Default, Attribute::Italic}});
-        local_client->info_show({format("Kakoune {}", version), version_face}, info, {}, InfoStyle::Prompt);
-    }
+        local_client->info_show({{{format("Kakoune {}", version), version_face},
+                                  {", more info at ", {}},
+                                  {":doc changelog", {.attributes=Attribute::Underline}}}},
+                                 std::move(info), {}, InfoStyle::Prompt);
 }
 
 inline void write_stdout(StringView str) { try { write(STDOUT_FILENO, str); } catch (runtime_error&) {} }
@@ -182,7 +133,7 @@ String config_directory()
     return format("{}/.config/kak", homedir());
 }
 
-static auto main_sel_first(const SelectionList& selections)
+auto main_sel_first(const SelectionList& selections)
 {
     auto beg = &*selections.begin(), end = &*selections.end();
     auto main = beg + selections.main_index();
@@ -190,18 +141,18 @@ static auto main_sel_first(const SelectionList& selections)
     return concatenated(View{main, end}, View{beg, main});
 }
 
-static const EnvVarDesc builtin_env_vars[] = { {
+const EnvVarDesc builtin_env_vars[] = { {
         "bufname", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return {context.buffer().display_name()}; }
     }, {
         "buffile", false,
         [](StringView name, const Context& context) -> Vector<String>
-        { return {context.buffer().name()}; }
+        { return {context.buffer().filename()}; }
     }, {
         "buflist", false,
         [](StringView name, const Context& context) -> Vector<String>
-        { return BufferManager::instance() | transform(&Buffer::display_name) | gather<Vector>(); }
+        { return BufferManager::instance() | transform(&Buffer::display_name) | gather<Vector<String>>(); }
     }, {
         "buf_line_count", false,
         [](StringView name, const Context& context) -> Vector<String>
@@ -268,8 +219,8 @@ static const EnvVarDesc builtin_env_vars[] = { {
         "client_list", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return ClientManager::instance() |
-                      transform([](const std::unique_ptr<Client>& c) -> const String&
-                                { return c->context().name(); }) | gather<Vector>(); }
+                      transform([](const UniquePtr<Client>& c) -> const String&
+                                { return c->context().name(); }) | gather<Vector<String>>(); }
     }, {
         "modified", false,
         [](StringView name, const Context& context) -> Vector<String>
@@ -306,6 +257,11 @@ static const EnvVarDesc builtin_env_vars[] = { {
         { auto cursor = context.selections().main().cursor();
           return {to_string(context.buffer().distance({0,0}, cursor))}; }
     }, {
+        "recording_register", false,
+        [](StringView name, const Context& context) -> Vector<String>
+        { const char reg = context.client().input_handler().recording_reg();
+          return {reg ? String{static_cast<Codepoint>(reg)} : ""}; }
+    }, {
         "selection_desc", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return {selection_to_string(ColumnType::Byte, context.buffer(), context.selections().main())}; }
@@ -315,21 +271,21 @@ static const EnvVarDesc builtin_env_vars[] = { {
         { return main_sel_first(context.selections()) |
                      transform([&buffer=context.buffer()](const Selection& sel) {
                          return selection_to_string(ColumnType::Byte, buffer, sel);
-                     }) | gather<Vector>(); }
+                     }) | gather<Vector<String>>(); }
     }, {
         "selections_char_desc", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return main_sel_first(context.selections()) |
                      transform([&buffer=context.buffer()](const Selection& sel) {
                          return selection_to_string(ColumnType::Codepoint, buffer, sel);
-                     }) | gather<Vector>(); }
+                     }) | gather<Vector<String>>(); }
     }, {
         "selections_display_column_desc", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return main_sel_first(context.selections()) |
                      transform([&buffer=context.buffer(), tabstop=context.options()["tabstop"].get<int>()](const Selection& sel) {
                          return selection_to_string(ColumnType::DisplayColumn, buffer, sel, tabstop);
-                     }) | gather<Vector>(); }
+                     }) | gather<Vector<String>>(); }
     }, {
         "selection_length", false,
         [](StringView name, const Context& context) -> Vector<String>
@@ -341,6 +297,10 @@ static const EnvVarDesc builtin_env_vars[] = { {
                      transform([&](const Selection& s) -> String {
                          return to_string(char_length(context.buffer(), s));
                      }) | gather<Vector<String>>(); }
+    }, {
+        "selection_count", false,
+        [](StringView name, const Context& context) -> Vector<String>
+        { return {to_string(context.selections().size())}; }
     }, {
         "window_width", false,
         [](StringView name, const Context& context) -> Vector<String>
@@ -357,14 +317,22 @@ static const EnvVarDesc builtin_env_vars[] = { {
         "window_range", false,
         [](StringView name, const Context& context) -> Vector<String>
         {
-            auto setup = context.window().compute_display_setup(context);
-            return {format("{} {} {} {}", setup.window_pos.line, setup.window_pos.column,
-                                          setup.window_range.line, setup.window_range.column)};
+            const auto& setup = context.window().last_display_setup();
+            const auto width = context.window().dimensions().column - setup.widget_columns;
+            return {to_string(setup.first_line), to_string(setup.first_column),
+                    to_string(setup.line_count), to_string(width)};
         }
     }, {
         "history", false,
         [](StringView name, const Context& context) -> Vector<String>
         { return history_as_strings(context.buffer().history()); }
+    }, {
+        "history_since_", true,
+        [](StringView name, const Context& context) -> Vector<String>
+        { return history_as_strings(
+            ArrayView(context.buffer().history())
+                .subrange(str_to_int(name.substr(14_byte)) + 1)
+        ); }
     }, {
         "uncommitted_modifications", false,
         [](StringView name, const Context& context) -> Vector<String>
@@ -377,10 +345,10 @@ void register_registers()
     RegisterManager& register_manager = RegisterManager::instance();
 
     for (Codepoint c : StringView{"abcdefghijklmnopqrstuvwxyz\"^@"})
-        register_manager.add_register(c, std::make_unique<StaticRegister>(String{c}));
+        register_manager.add_register(c, make_unique_ptr<StaticRegister>(String{c}));
 
     for (Codepoint c : StringView{"/|:\\"})
-        register_manager.add_register(c, std::make_unique<HistoryRegister>(String{c}));
+        register_manager.add_register(c, make_unique_ptr<HistoryRegister>(String{c}));
 
     using StringList = Vector<String, MemoryDomain::Registers>;
 
@@ -432,7 +400,7 @@ void register_registers()
             }));
     }
 
-    register_manager.add_register('_', std::make_unique<NullRegister>());
+    register_manager.add_register('_', make_unique_ptr<NullRegister>());
 }
 
 void register_keymaps()
@@ -454,35 +422,35 @@ void register_keymaps()
     keymaps.map_key(shift(Key::Home), KeymapMode::Normal, {alt('H')}, "");
 }
 
-static void check_tabstop(const int& val)
+void check_tabstop(const int& val)
 {
     if (val < 1) throw runtime_error{"tabstop should be strictly positive"};
 }
 
-static void check_indentwidth(const int& val)
+void check_indentwidth(const int& val)
 {
     if (val < 0) throw runtime_error{"indentwidth should be positive or zero"};
 }
 
-static void check_scrolloff(const DisplayCoord& so)
+void check_scrolloff(const DisplayCoord& so)
 {
     if (so.line < 0 or so.column < 0)
         throw runtime_error{"scroll offset must be positive or zero"};
 }
 
-static void check_timeout(const int& timeout)
+void check_timeout(const int& timeout)
 {
     if (timeout < 50)
         throw runtime_error{"the minimum acceptable timeout is 50 milliseconds"};
 }
 
-static void check_extra_word_chars(const Vector<Codepoint, MemoryDomain::Options>& extra_chars)
+void check_extra_word_chars(const Vector<Codepoint, MemoryDomain::Options>& extra_chars)
 {
     if (any_of(extra_chars, is_blank))
         throw runtime_error{"blanks are not accepted for extra completion characters"};
 }
 
-static void check_matching_pairs(const Vector<Codepoint, MemoryDomain::Options>& pairs)
+void check_matching_pairs(const Vector<Codepoint, MemoryDomain::Options>& pairs)
 {
     if ((pairs.size() % 2) != 0)
         throw runtime_error{"matching pairs should have a pair number of element"};
@@ -500,6 +468,7 @@ void register_options()
         "scrolloff", "number of lines and columns to keep visible main cursor when scrolling",
         {0,0});
     reg.declare_option("eolformat", "end of line format", EolFormat::Lf);
+    reg.declare_option("finaleol", "write and end of line at end of file", FinalEol::Present);
     reg.declare_option("BOM", "byte order mark to use when writing buffer",
                        ByteOrderMark::None);
     reg.declare_option("incsearch",
@@ -550,12 +519,15 @@ void register_options()
                        "    terminal_assistant             clippy|cat|dilbert|none|off\n"
                        "    terminal_status_on_top         bool\n"
                        "    terminal_set_title             bool\n"
+                       "    terminal_title                 str\n"
                        "    terminal_enable_mouse          bool\n"
                        "    terminal_synchronized          bool\n"
                        "    terminal_wheel_scroll_amount   int\n"
                        "    terminal_shift_function_key    int\n"
                        "    terminal_padding_char          codepoint\n"
-                       "    terminal_padding_fill          bool\n",
+                       "    terminal_padding_fill          bool\n"
+                       "    terminal_cursor_native         bool\n"
+                       "    terminal_info_max_width        int\n",
                        UserInterface::Options{});
     reg.declare_option("modelinefmt", "format string used to generate the modeline",
                        "%val{bufname} %val{cursor_line}:%val{cursor_char_column} {{context_info}} {{mode_info}} - %val{client}@[%val{session}]"_str);
@@ -573,9 +545,8 @@ void register_options()
     reg.declare_option<int>("startup_info_version", "version up to which startup info changes should be hidden", 0);
 }
 
-static Client* local_client = nullptr;
-static int local_client_exit = 0;
-static bool convert_to_client_pending = false;
+Client* local_client = nullptr;
+bool convert_to_client_pending = false;
 
 enum class UIType
 {
@@ -593,7 +564,7 @@ UIType parse_ui_type(StringView ui_name)
     throw parameter_error(format("error: unknown ui type: '{}'", ui_name));
 }
 
-std::unique_ptr<UserInterface> make_ui(UIType ui_type)
+UniquePtr<UserInterface> make_ui(UIType ui_type)
 {
     struct DummyUI : UserInterface
     {
@@ -607,20 +578,20 @@ std::unique_ptr<UserInterface> make_ui(UIType ui_type)
         void info_show(const DisplayLine&, const DisplayLineList&, DisplayCoord, Face, InfoStyle) override {}
         void info_hide() override {}
 
-        void draw(const DisplayBuffer&, const Face&, const Face&) override {}
-        void draw_status(const DisplayLine&, const DisplayLine&, const Face&) override {}
+        void draw(const DisplayBuffer&, DisplayCoord, const Face&, const Face&, ColumnCount) override {}
+        void draw_status(const DisplayLine&, const DisplayLine&, const ColumnCount, const DisplayLine&, const Face&, StatusStyle) override {}
         DisplayCoord dimensions() override { return {24,80}; }
-        void set_cursor(CursorMode, DisplayCoord) override {}
         void refresh(bool) override {}
         void set_on_key(OnKeyCallback) override {}
+        void set_on_paste(OnPasteCallback) override {}
         void set_ui_options(const Options&) override {}
     };
 
     switch (ui_type)
     {
-        case UIType::Terminal: return std::make_unique<TerminalUI>();
-        case UIType::Json: return std::make_unique<JsonUI>();
-        case UIType::Dummy: return std::make_unique<DummyUI>();
+        case UIType::Terminal: return make_unique_ptr<TerminalUI>();
+        case UIType::Json: return make_unique_ptr<JsonUI>();
+        case UIType::Dummy: return make_unique_ptr<DummyUI>();
     }
     throw logic_error{};
 }
@@ -639,50 +610,22 @@ pid_t fork_server_to_background()
     return 0;
 }
 
-std::unique_ptr<UserInterface> create_local_ui(UIType ui_type)
+UniquePtr<UserInterface> create_local_ui(UIType ui_type)
 {
-    if (ui_type != UIType::Terminal)
-        return make_ui(ui_type);
+    auto ui = make_ui(ui_type);
 
-    struct LocalUI : TerminalUI
-    {
-        LocalUI()
+    static SignalHandler old_handler = set_signal_handler(SIGTSTP, [](int sig) {
+        if (ClientManager::instance().count() == 1 and
+            *ClientManager::instance().begin() == local_client and
+            not Server::instance().is_daemon())
+            old_handler(sig);
+        else
         {
-            set_signal_handler(SIGTSTP, [](int) {
-                if (ClientManager::instance().count() == 1 and
-                    *ClientManager::instance().begin() == local_client)
-                    TerminalUI::instance().suspend();
-                else
-                    convert_to_client_pending = true;
-           });
+            convert_to_client_pending = true;
+            set_signal_handler(SIGTSTP, old_handler);
         }
-
-        ~LocalUI() override
-        {
-            local_client = nullptr;
-            if (convert_to_client_pending or
-                ClientManager::instance().empty())
-                return;
-
-            if (fork_server_to_background())
-            {
-                this->TerminalUI::~TerminalUI();
-                exit(local_client_exit);
-            }
-        }
-    };
-
-    if (not isatty(0))
-    {
-        // move stdin to another fd, and restore tty as stdin
-        int fd = dup(0);
-        int tty = open("/dev/tty", O_RDONLY);
-        dup2(tty, 0);
-        close(tty);
-        create_fifo_buffer("*stdin*", fd, Buffer::Flags::None);
-    }
-
-    return std::make_unique<LocalUI>();
+    });
+    return ui;
 }
 
 int run_client(StringView session, StringView name, StringView client_init,
@@ -696,7 +639,7 @@ int run_client(StringView session, StringView name, StringView client_init,
         // So only worry about making the tty your stdin if:
         // (a) ui_type is Terminal, *and*
         // (b) fd 0 is not interactive.
-        if (ui_type == UIType::Terminal && not isatty(0))
+        if (ui_type == UIType::Terminal and not isatty(0))
         {
             // move stdin to another fd, and restore tty as stdin
             stdin_fd = dup(0);
@@ -742,7 +685,7 @@ enum class ServerFlags
 constexpr bool with_bit_ops(Meta::Type<ServerFlags>) { return true; }
 
 int run_server(StringView session, StringView server_init,
-               StringView client_init, Optional<BufferCoord> init_coord,
+               StringView client_init, StringView init_buffer, Optional<BufferCoord> init_coord,
                ServerFlags flags, UIType ui_type, DebugFlags debug_flags,
                ConstArrayView<StringView> files)
 {
@@ -780,14 +723,11 @@ int run_server(StringView session, StringView server_init,
     write_to_debug_buffer("*** This is the debug buffer, where debug info will be written ***");
 
 #ifdef KAK_DEBUG
-    const auto start_time = Clock::now();
-    UnitTest::run_all_tests();
-
-    if (debug_flags & DebugFlags::Profile)
     {
-        using namespace std::chrono;
-        write_to_debug_buffer(format("running the unit tests took {} ms",
-                                     duration_cast<milliseconds>(Clock::now() - start_time).count()));
+        ProfileScope profile{debug_flags, [&](std::chrono::microseconds duration) {
+            write_to_debug_buffer(format("running the unit tests took {} ms", duration.count()));
+        }};
+        UnitTest::run_all_tests();
     }
 #endif
 
@@ -805,10 +745,22 @@ int run_server(StringView session, StringView server_init,
                                      "    {}", error.what()));
     }
 
+    {
+        Context empty_context{Context::EmptyContextFlag{}};
+        global_scope.hooks().run_hook(Hook::EnterDirectory, real_path("."), empty_context);
+        global_scope.hooks().run_hook(Hook::KakBegin, session, empty_context);
+    }
+
     if (not server_init.empty()) try
     {
         Context init_context{Context::EmptyContextFlag{}};
         command_manager.execute(server_init, init_context);
+    }
+    catch (const kill_session& kill)
+    {
+        Context empty_context{Context::EmptyContextFlag{}};
+        global_scope.hooks().run_hook(Hook::KakEnd, "", empty_context);
+        return kill.exit_status;
     }
     catch (runtime_error& error)
     {
@@ -817,16 +769,9 @@ int run_server(StringView session, StringView server_init,
                                      "    {}", error.what()));
     }
 
-    {
-        Context empty_context{Context::EmptyContextFlag{}};
-        global_scope.hooks().run_hook(Hook::KakBegin, session, empty_context);
-    }
-
     if (not files.empty()) try
     {
-        // create buffers in reverse order so that the first given buffer
-        // is the most recently created one.
-        for (auto& file : files | reverse())
+        for (auto& file : files)
         {
             try
             {
@@ -850,19 +795,30 @@ int run_server(StringView session, StringView server_init,
          write_to_debug_buffer(format("error while opening command line files: {}", error.what()));
     }
 
+    int exit_status = 0;
     try
     {
+        if (ui_type == UIType::Terminal and not isatty(0))
+        {
+            // move stdin to another fd, and restore tty as stdin
+            int fd = dup(0);
+            int tty = open("/dev/tty", O_RDONLY);
+            dup2(tty, 0);
+            close(tty);
+            create_fifo_buffer("*stdin*", fd, Buffer::Flags::None, AutoScroll::NotInitially);
+        }
+
         if (not server.is_daemon())
         {
             local_client = client_manager.create_client(
-                 create_local_ui(ui_type), getpid(), {}, get_env_vars(), client_init, std::move(init_coord),
-                 [](int status) { local_client_exit = status; });
+                 create_local_ui(ui_type), getpid(), {}, get_env_vars(), client_init, init_buffer, std::move(init_coord),
+                 [&](int status) { exit_status = status; });
 
             if (startup_error and local_client)
-                local_client->print_status({
+                local_client->print_status({}, {
                     "error during startup, see `:buffer *debug*` for details",
                     local_client->context().faces()["Error"]
-                });
+                }, -1, StatusStyle::Status);
 
             if (flags & ServerFlags::StartupInfo and local_client)
                 show_startup_info(local_client, global_scope.options()["startup_info_version"].get<int>());
@@ -875,13 +831,20 @@ int run_server(StringView session, StringView server_init,
 
             // Loop so that eventual inputs happening during the processing are handled as
             // well, avoiding unneeded redraws.
-            bool allow_blocking = not client_manager.has_pending_inputs();
-            while (event_manager.handle_next_events(EventMode::Normal, nullptr, allow_blocking))
+            Optional<std::chrono::nanoseconds> timeout;
+            if (client_manager.has_pending_inputs())
+                timeout = std::chrono::nanoseconds{};
+            try
             {
-                if (client_manager.process_pending_inputs())
-                    break;
-                allow_blocking = false;
+                while (event_manager.handle_next_events(EventMode::Normal, nullptr, timeout))
+                {
+                    if (client_manager.process_pending_inputs())
+                        break;
+                    timeout = std::chrono::nanoseconds{};
+                }
             }
+            catch (const cancel&) {}
+
             client_manager.process_pending_inputs();
 
             client_manager.clear_client_trash();
@@ -890,24 +853,22 @@ int run_server(StringView session, StringView server_init,
             global_scope.option_registry().clear_option_trash();
 
             if (local_client and not contains(client_manager, local_client))
-                local_client = nullptr;
-            else if (local_client and not local_client->is_ui_ok())
             {
-                ClientManager::instance().remove_client(*local_client, false, -1);
                 local_client = nullptr;
-                if (not client_manager.empty() and fork_server_to_background())
-                    return 0;
+                if ((not client_manager.empty() or server.is_daemon()) and fork_server_to_background())
+                    exit(exit_status); // We do not want to run destructors and hooks here
             }
             else if (convert_to_client_pending)
             {
                 kak_assert(local_client);
                 auto& local_context = local_client->context();
-                const String client_name = local_context.name();
-                const String buffer_name = local_context.buffer().name();
-                const String selections = selection_list_to_string(ColumnType::Byte, local_context.selections());
+                String client_name = local_context.name();
+                String buffer_name = local_context.buffer().name();
+                String selections = selection_list_to_string(ColumnType::Byte, local_context.selections());
 
                 ClientManager::instance().remove_client(*local_client, true, 0);
                 client_manager.clear_client_trash();
+                local_client = nullptr;
                 convert_to_client_pending = false;
 
                 if (fork_server_to_background())
@@ -922,7 +883,7 @@ int run_server(StringView session, StringView server_init,
     }
     catch (const kill_session& kill)
     {
-        local_client_exit = kill.exit_status;
+        exit_status = kill.exit_status;
     }
 
     {
@@ -930,7 +891,7 @@ int run_server(StringView session, StringView server_init,
         global_scope.hooks().run_hook(Hook::KakEnd, "", empty_context);
     }
 
-    return local_client_exit;
+    return exit_status;
 }
 
 int run_filter(StringView keystr, ConstArrayView<StringView> files, bool quiet, StringView suffix_backup)
@@ -973,10 +934,10 @@ int run_filter(StringView keystr, ConstArrayView<StringView> files, bool quiet, 
         {
             Buffer* buffer = open_file_buffer(file, Buffer::Flags::NoHooks);
             if (not suffix_backup.empty())
-                write_buffer_to_file(*buffer, buffer->name() + suffix_backup,
+                write_buffer_to_file(*buffer, buffer->filename() + suffix_backup,
                                      WriteMethod::Overwrite, WriteFlags::None);
             apply_to_buffer(*buffer);
-            write_buffer_to_file(*buffer, buffer->name(),
+            write_buffer_to_file(*buffer, buffer->filename(),
                                  WriteMethod::Overwrite, WriteFlags::None);
             buffer_manager.delete_buffer(*buffer);
         }
@@ -1045,6 +1006,8 @@ void signal_handler(int signal)
 
 }
 
+}
+
 int main(int argc, char* argv[])
 {
     using namespace Kakoune;
@@ -1061,29 +1024,29 @@ int main(int argc, char* argv[])
     set_signal_handler(SIGTTOU, SIG_IGN);
 
     const ParameterDesc param_desc{
-        SwitchMap{ { "c", { true,  "connect to given session" } },
-                   { "e", { true,  "execute argument on client initialisation" } },
-                   { "E", { true,  "execute argument on server initialisation" } },
-                   { "n", { false, "do not source kakrc files on startup" } },
-                   { "s", { true,  "set session name" } },
-                   { "d", { false, "run as a headless session (requires -s)" } },
-                   { "p", { true,  "just send stdin as commands to the given session" } },
-                   { "f", { true,  "filter: for each file, select the entire buffer and execute the given keys" } },
-                   { "i", { true, "backup the files on which a filter is applied using the given suffix" } },
-                   { "q", { false, "in filter mode, be quiet about errors applying keys" } },
-                   { "ui", { true, "set the type of user interface to use (terminal, dummy, or json)" } },
-                   { "l", { false, "list existing sessions" } },
-                   { "clear", { false, "clear dead sessions" } },
-                   { "debug", { true, "initial debug option value" } },
-                   { "version", { false, "display kakoune version and exit" } },
-                   { "ro", { false, "readonly mode" } },
-                   { "help", { false, "display a help message and quit" } } }
+        SwitchMap{ { "c", { ArgCompleter{},  "connect to given session" } },
+                   { "C", { ArgCompleter{},  "connect to given session, create if it does not exist" } },
+                   { "e", { ArgCompleter{},  "execute argument on client initialisation" } },
+                   { "E", { ArgCompleter{},  "execute argument on server initialisation" } },
+                   { "n", { {}, "do not source kakrc files on startup" } },
+                   { "s", { ArgCompleter{},  "set session name" } },
+                   { "d", { {}, "run as a headless session (requires -s)" } },
+                   { "p", { ArgCompleter{},  "just send stdin as commands to the given session" } },
+                   { "f", { ArgCompleter{},  "filter: for each file, select the entire buffer and execute the given keys" } },
+                   { "i", { ArgCompleter{}, "backup the files on which a filter is applied using the given suffix" } },
+                   { "q", { {}, "in filter mode, be quiet about errors applying keys" } },
+                   { "ui", { ArgCompleter{}, "set the type of user interface to use (terminal, dummy, or json)" } },
+                   { "l", { {}, "list existing sessions" } },
+                   { "clear", { {}, "clear dead sessions" } },
+                   { "debug", { ArgCompleter{}, "initial debug option value" } },
+                   { "version", { {}, "display kakoune version and exit" } },
+                   { "ro", { {}, "readonly mode" } },
+                   { "help", { {}, "display a help message and quit" } } }
     };
 
     try
     {
-        auto show_usage = [&]()
-        {
+        auto show_usage = [&]() {
             write_stdout(format("Usage: {} [options] [file]... [+<line>[:<col>]|+:]\n\n"
                     "Options:\n"
                     "{}\n"
@@ -1117,14 +1080,16 @@ int main(int argc, char* argv[])
         const bool clear_sessions = (bool)parser.get_switch("clear");
         if (list_sessions or clear_sessions)
         {
-            for (auto& session : list_files(session_directory()))
-            {
+            list_files(session_directory(), [&](StringView session, auto&) {
+                if (session.substr(0_byte, 1_byte) == ".")
+                    return;
+
                 const bool valid = check_session(session);
                 if (list_sessions)
                     write_stdout(format("{}{}\n", session, valid ? "" : " (dead)"));
                 if (not valid and clear_sessions)
                     unlink(session_path(session).c_str());
-            }
+            });
             return 0;
         }
 
@@ -1167,7 +1132,7 @@ int main(int argc, char* argv[])
         {
             if (not name.empty() and name[0_byte] == '+')
             {
-                if (name == "+" or name  == "+:")
+                if (name == "+" or name == "+:")
                 {
                     client_init = client_init + "; exec gj";
                     continue;
@@ -1188,19 +1153,25 @@ int main(int argc, char* argv[])
             files.emplace_back(name);
         }
 
-        if (auto server_session = parser.get_switch("c"))
+        if ((bool)parser.get_switch("c") + (bool)parser.get_switch("C") + (bool)parser.get_switch("s") > 1)
         {
-            for (auto opt : { "n", "s", "d", "E", "ro" })
+            write_stderr("error: -s, -c and -C are mutually exclusive\n");
+            return -1;
+        }
+        if (parser.get_switch("c") or (parser.get_switch("C") and check_session(*parser.get_switch("C"))))
+        {
+            for (auto opt : { "n", "d", "E", "ro" })
             {
                 if (parser.get_switch(opt))
                 {
-                    write_stderr(format("error: -{} is incompatible with -c\n", opt));
+                    write_stderr(format("error: -{} incompatible with connecting to an existing session\n", opt));
                     return -1;
                 }
             }
+            StringView session = parser.get_switch("c") ? *parser.get_switch("c") : *parser.get_switch("C");
             String new_files;
             for (auto name : files) {
-                new_files += format("edit '{}'", escape(real_path(name), "'", '\\'));
+                new_files += format("edit '{}'", escape(real_path(name), "'", '\''));
                 if (init_coord) {
                     new_files += format(" {} {}", init_coord->line + 1, init_coord->column + 1);
                     init_coord.reset();
@@ -1208,11 +1179,11 @@ int main(int argc, char* argv[])
                 new_files += ";";
             }
 
-            return run_client(*server_session, {}, new_files + client_init, init_coord, ui_type, false);
+            return run_client(session, {}, new_files + client_init, init_coord, ui_type, false);
         }
         else
         {
-            StringView session = parser.get_switch("s").value_or(StringView{});
+            StringView session = parser.get_switch("C").value_or(parser.get_switch("s").value_or(StringView{}));
             try
             {
                 auto ignore_kakrc = (bool)parser.get_switch("n");
@@ -1222,7 +1193,7 @@ int main(int argc, char* argv[])
                              ((argc == 1 or (ignore_kakrc and argc == 2))
                               and isatty(0)                               ? ServerFlags::StartupInfo : ServerFlags::None);
                 auto debug_flags = option_from_string(Meta::Type<DebugFlags>{}, parser.get_switch("debug").value_or(""));
-                return run_server(session, server_init, client_init, init_coord, flags, ui_type, debug_flags, files);
+                return run_server(session, server_init, client_init, files.empty() ? StringView{} : files[0], init_coord, flags, ui_type, debug_flags, files);
             }
             catch (convert_to_client_mode& convert)
             {

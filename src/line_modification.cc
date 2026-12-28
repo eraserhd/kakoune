@@ -2,6 +2,7 @@
 
 #include "buffer.hh"
 #include "unit_tests.hh"
+#include "ranges.hh"
 
 namespace Kakoune
 {
@@ -88,12 +89,6 @@ Vector<LineModification> compute_line_modifications(const Buffer& buffer, size_t
     return res;
 }
 
-bool operator==(const LineModification& lhs, const LineModification& rhs)
-{
-    return lhs.old_line == rhs.old_line and lhs.new_line == rhs.new_line and
-           lhs.num_removed == rhs.num_removed and lhs.num_added == rhs.num_added;
-}
-
 void LineRangeSet::update(ConstArrayView<LineModification> modifs)
 {
     if (modifs.empty())
@@ -147,26 +142,27 @@ void LineRangeSet::update(ConstArrayView<LineModification> modifs)
 
 void LineRangeSet::add_range(LineRange range, FunctionRef<void (LineRange)> on_new_range)
 {
-    auto it = std::lower_bound(begin(), end(), range.begin,
-                               [](LineRange range, LineCount line) { return range.end < line; });
-    if (it == end() or it->begin > range.end)
+    auto insert_at = std::lower_bound(begin(), end(), range.begin,
+                                      [](LineRange range, LineCount line) { return range.end < line; });
+    if (insert_at == end() or insert_at->begin > range.end)
         on_new_range(range);
     else
     {
         auto pos = range.begin;
-        while (it != end() and it->begin <= range.end)
+        auto it = insert_at;
+        for (; it != end() and it->begin <= range.end; ++it)
         {
             if (pos < it->begin)
                 on_new_range({pos, it->begin});
 
             range = LineRange{std::min(range.begin, it->begin), std::max(range.end, it->end)};
             pos = it->end;
-            it = erase(it);
         }
+        insert_at = erase(insert_at, it);
         if (pos < range.end)
             on_new_range({pos, range.end});
     }
-    insert(it, range);
+    insert(insert_at, range);
 }
 
 void LineRangeSet::remove_range(LineRange range)
@@ -201,7 +197,7 @@ void LineRangeSet::remove_range(LineRange range)
 
 UnitTest test_line_modifications{[]()
 {
-    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create({lines})...}; };
+    auto make_lines = [](auto&&... lines) { return BufferLines{StringData::create(lines)...}; };
 
     {
         Buffer buffer("test", Buffer::Flags::None, make_lines("line 1\n", "line 2\n"));

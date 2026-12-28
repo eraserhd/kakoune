@@ -39,7 +39,7 @@ define-command -hidden doc-parse-anchors %{
     evaluate-commands -draft %{ try %{
         set-option buffer doc_anchors %val{timestamp}
         # Find sections as add them as imlicit anchors
-        execute-keys <percent> s ^={2,}\h+([^\n]+)$ <ret>
+        execute-keys <percent> s ^={2,}\h+(\N+)$ <ret>
         evaluate-commands -itersel %{
             set-option -add buffer doc_anchors "%val{selection_desc}|%sh{printf '%s' ""$kak_main_reg_1"" | tr '[A-Z ]' '[a-z-]'}"
         }
@@ -99,13 +99,13 @@ define-command -hidden doc-follow-link %{
 
 define-command -params 1 -hidden doc-render %{
     edit! -scratch "*doc-%sh{basename $1 .asciidoc}*"
-    execute-keys "!cat %arg{1}<ret>gg"
+    execute-keys "!cat '%arg{1}'<ret>gg"
 
     doc-parse-anchors
 
     # Join paragraphs together
     try %{
-        execute-keys -draft '%S\n{2,}|(?<lt>=\+)\n|^[^\n]+::\n|^\h*[*-]\h+<ret>' \
+        execute-keys -draft '%S\n{2,}|(?<lt>=\+)\n|^\N+::\n|^\h*[*-]\h+<ret>' \
             <a-K>^\h*-{2,}(\n|\z)<ret> S\n\z<ret> <a-k>\n<ret> <a-j>
     }
 
@@ -114,11 +114,11 @@ define-command -params 1 -hidden doc-render %{
 
     # Setup the doc_render_ranges option
     set-option buffer doc_render_ranges %val{timestamp}
-    doc-render-regex \B(?<!\\)\*(?=\S)[^\n]+?(?<=\S)(?<!\\)\*\B \A|.\z 'H' default+b
-    doc-render-regex \b(?<!\\)_(?=\S)[^\n]+?(?<=\S)(?<!\\)_\b \A|.\z 'H' default+i
-    doc-render-regex \B(?<!\\)`(?=\S)[^\n]+?(?<=\S)`\B \A|.\z 'H' mono
-    doc-render-regex ^=\h+[^\n]+ ^=\h+ '~' title
-    doc-render-regex ^={2,}\h+[^\n]+ ^={2,}\h+ '' header
+    doc-render-regex \B(?<!\\)\*(?=\S)\N+?(?<=\S)(?<!\\)\*\B \A|.\z 'H' default+b
+    doc-render-regex \b(?<!\\)_(?=\S)\N+?(?<=\S)(?<!\\)_\b \A|.\z 'H' default+i
+    doc-render-regex \B(?<!\\)`(?=\S)\N+?(?<=\S)`\B \A|.\z 'H' mono
+    doc-render-regex ^=\h+\N+ ^=\h+ '~' title
+    doc-render-regex ^={2,}\h+\N+ ^={2,}\h+ '' header
     doc-render-regex ^\h*-{2,}\n\h*.*?^\h*-{2,}\n ^\h*-{2,}\n '' block
 
     doc-parse-links
@@ -131,37 +131,10 @@ define-command -params 1 -hidden doc-render %{
     set-option buffer readonly true
     add-highlighter buffer/ ranges doc_render_ranges
     add-highlighter buffer/ wrap -word -indent
-    map buffer normal <ret> ': doc-follow-link<ret>'
+    map buffer normal <ret> :doc-follow-link<ret>
 }
 
-define-command -params 0..2 \
-    -shell-script-candidates %{
-        case "$kak_token_to_complete" in
-            0)
-                find -L \
-                    "${kak_config}/autoload/" \
-                    "${kak_runtime}/doc/" \
-                    "${kak_runtime}/rc/" \
-                    -type f -name "*.asciidoc" 2>/dev/null |
-                    sed 's,.*/,,; s/\.[^.]*$//';;
-            1)
-                page=$(
-                    find -L \
-                        "${kak_config}/autoload/" \
-                        "${kak_runtime}/doc/" \
-                        "${kak_runtime}/rc/" \
-                        -type f -name "$1.asciidoc" 2>/dev/null |
-                        head -1
-                )
-                if [ -f "${page}" ]; then
-                    awk '
-                        /^==+ +/ { sub(/^==+ +/, ""); print }
-                        /^\[\[[^\]]+\]\]/ { sub(/^\[\[/, ""); sub(/\]\].*/, ""); print }
-                    ' < $page | tr '[A-Z ]' '[a-z-]'
-                fi;;
-        esac
-    } \
-    doc -docstring %{
+define-command doc -params 0..2 -docstring %{
         doc <topic> [<keyword>]: open a buffer containing documentation about a given topic
         An optional keyword argument can be passed to the function, which will be automatically selected in the documentation
 
@@ -190,6 +163,33 @@ define-command -params 0..2 \
             printf 'fail No such doc file: %s\n' "$topic.asciidoc"
         fi
     }
+}
+
+complete-command -menu doc shell-script-candidates %{
+    case "$kak_token_to_complete" in
+        0)
+            find -L \
+                "${kak_config}/autoload/" \
+                "${kak_runtime}/doc/" \
+                "${kak_runtime}/rc/" \
+                -type f -name "*.asciidoc" 2>/dev/null |
+                sed 's,.*/,,; s/\.[^.]*$//';;
+        1)
+            page=$(
+                find -L \
+                    "${kak_config}/autoload/" \
+                    "${kak_runtime}/doc/" \
+                    "${kak_runtime}/rc/" \
+                    -type f -name "$1.asciidoc" 2>/dev/null |
+                    head -1
+            )
+            if [ -f "${page}" ]; then
+                awk '
+                    /^==+ +/ { sub(/^==+ +/, ""); print }
+                    /^\[\[[^\]]+\]\]/ { sub(/^\[\[/, ""); sub(/\]\].*/, ""); print }
+                ' < $page | tr '[A-Z ]' '[a-z-]'
+            fi;;
+    esac | sort
 }
 
 alias global help doc

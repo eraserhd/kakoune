@@ -1,34 +1,31 @@
 #ifndef command_manager_hh_INCLUDED
 #define command_manager_hh_INCLUDED
 
-#include "coord.hh"
 #include "completion.hh"
 #include "array_view.hh"
+#include "ref_ptr.hh"
 #include "shell_manager.hh"
 #include "parameters_parser.hh"
 #include "string.hh"
 #include "optional.hh"
 #include "utils.hh"
 #include "hash_map.hh"
-
-#include <functional>
-#include <initializer_list>
+#include "function.hh"
 
 namespace Kakoune
 {
 
 class Context;
 using CommandParameters = ConstArrayView<String>;
-using CommandFunc = std::function<void (const ParametersParser& parser,
+using CommandFunc = Function<void (const ParametersParser& parser,
                                         Context& context,
                                         const ShellContext& shell_context)>;
 
-using CommandCompleter = std::function<Completions (const Context& context,
-                                                    CompletionFlags,
+using CommandCompleter = Function<Completions (const Context& context,
                                                     CommandParameters,
                                                     size_t, ByteCount)>;
 
-using CommandHelper = std::function<String (const Context& context, CommandParameters)>;
+using CommandHelper = Function<String (const Context& context, CommandParameters)>;
 
 enum class CommandFlags
 {
@@ -45,7 +42,7 @@ struct Token
     {
         Raw,
         RawQuoted,
-        RawEval,
+        Expand,
         ShellExpand,
         RegisterExpand,
         OptionExpand,
@@ -93,13 +90,6 @@ public:
                                 const ShellContext& shell_context);
 
 
-    Completions complete(const Context& context, CompletionFlags flags,
-                         StringView command_line, ByteCount cursor_pos);
-
-    Completions complete(const Context& context, CompletionFlags flags,
-                         CommandParameters params,
-                         size_t token_to_complete, ByteCount pos_in_token);
-
     Optional<CommandInfo> command_info(const Context& context,
                                        StringView command_line) const;
 
@@ -112,21 +102,47 @@ public:
                           CommandHelper helper = CommandHelper(),
                           CommandCompleter completer = CommandCompleter());
 
-    Completions complete_command_name(const Context& context, StringView query) const;
+    void set_command_completer(StringView command_name, CommandCompleter completer);
 
-    void clear_last_complete_command() { m_last_complete_command = String{}; }
+    Completions complete_command_name(const Context& context, StringView query) const;
 
     bool module_defined(StringView module_name) const;
 
     void register_module(String module_name, String commands);
 
     void load_module(StringView module_name, Context& context);
+    HashSet<String> loaded_modules() const;
 
     Completions complete_module_name(StringView query) const;
 
-private:
-    struct Command
+    struct Completer
     {
+        Completions operator()(const Context& context,
+                              StringView command_line, ByteCount cursor_pos);
+
+    private:
+        String m_last_complete_command;
+        CommandCompleter m_command_completer;
+    };
+
+    struct NestedCompleter
+    {
+        Completions operator()(const Context& context, CommandParameters params,
+                               size_t token_to_complete, ByteCount pos_in_token);
+
+    private:
+        String m_last_complete_command;
+        CommandCompleter m_command_completer;
+    };
+
+private:
+    struct Command : RefCountable
+    {
+        Command(CommandFunc&& func, String&& docstring, ParameterDesc&& param_desc,
+                CommandFlags flags, CommandHelper&& helper, CommandCompleter&& completer)
+           : func{std::move(func)}, docstring{std::move(docstring)}, param_desc{std::move(param_desc)},
+             flags(flags), helper{std::move(helper)}, completer{std::move(completer)} {}
+
         CommandFunc func;
         String docstring;
         ParameterDesc param_desc;
@@ -134,9 +150,8 @@ private:
         CommandHelper helper;
         CommandCompleter completer;
     };
-    using CommandMap = HashMap<String, Command, MemoryDomain::Commands>;
+    using CommandMap = HashMap<String, RefPtr<Command>, MemoryDomain::Commands>;
     CommandMap m_commands;
-    String m_last_complete_command;
     int m_command_depth = 0;
 
     struct Module
